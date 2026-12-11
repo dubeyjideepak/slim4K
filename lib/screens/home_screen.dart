@@ -34,6 +34,13 @@ class _HomeScreenState extends State<HomeScreen> {
   String _activeEncoder = 'Detecting...';
   bool _isProcessingBatch = false;
   bool _isBatchCancelled = false;
+  bool _isVerifyingRemotePermission = false;
+  bool _checkedRemoteTerms = false;
+
+  bool get _isAnyTaskCompressing =>
+      _isVerifyingRemotePermission ||
+      _isProcessingBatch ||
+      _tasks.any((t) => t.status == TaskStatus.compressing);
   CompressionPreset _selectedPreset = CompressionPreset.smartAdaptive;
   int _customBitrateKbps = 10000;
 
@@ -63,12 +70,13 @@ class _HomeScreenState extends State<HomeScreen> {
     _checkInitialFile();
     _checkAppUpdates();
 
-    // Check single concurrent device rule on startup
+    // Check single concurrent device rule and remote T&C updates on startup
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final user = _authService.currentUser;
       if (user != null && _quotaService.isSeatLimitReached) {
         _showSeatLimitModal(user);
       }
+      _maybeShowRemoteTermsUpdate();
     });
   }
 
@@ -81,6 +89,17 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _onQuotaUpdated() {
     if (mounted) setState(() {});
+    _maybeShowRemoteTermsUpdate();
+  }
+
+  Future<void> _maybeShowRemoteTermsUpdate() async {
+    if (_checkedRemoteTerms || !_quotaService.isInitialized) return;
+    if ((_quotaService.termsVersion ?? '').trim().isEmpty) return;
+    _checkedRemoteTerms = true;
+    final unseen = await _quotaService.hasUnseenTermsUpdate();
+    if (!unseen || !mounted) return;
+    await showSlim4KTermsDialog(context);
+    await _quotaService.markTermsVersionSeen();
   }
 
   Future<void> _checkActivation() async {
@@ -216,7 +235,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   TextButton.icon(
                     onPressed: () {
                       AppUpdateService().launchUpdateDownload(update.downloadUrl);
-                      Navigator.pop(ctx);
+                      if (!update.isMandatory) {
+                        Navigator.pop(ctx);
+                      }
                     },
                     icon: const Icon(Icons.open_in_browser, size: 14, color: Colors.white70),
                     label: const Text('Download in Browser', style: TextStyle(color: Colors.white70, fontSize: 12)),
@@ -518,7 +539,94 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _startCompression(VideoTask task) async {
+  Future<bool> _verifyLivePermissionBeforeSlim() async {
+    if (mounted) {
+      setState(() => _isVerifyingRemotePermission = true);
+    }
+    try {
+      final perm = await _activationService.verifyLiveSlimPermission();
+      if (!mounted) return false;
+
+      if (perm.allowed) {
+        if (_activationService.currentActivation != null) {
+          setState(() => _activation = _activationService.currentActivation);
+        }
+        return true;
+      }
+
+      if (perm.lockApp) {
+        _isBatchCancelled = true;
+        setState(() {
+          _activation = _activationService.currentActivation;
+          _isProcessingBatch = false;
+        });
+        return false;
+      }
+
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: const Color(0xFF161B22),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(
+              color: perm.offlineBlocked ? Colors.amber : Colors.redAccent,
+            ),
+          ),
+          title: Row(
+            children: [
+              Icon(
+                perm.offlineBlocked ? Icons.wifi_off_rounded : Icons.block_rounded,
+                color: perm.offlineBlocked ? Colors.amber : Colors.redAccent,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  perm.offlineBlocked
+                      ? 'Internet Connection Required'
+                      : 'Slimming Disabled by Admin',
+                  style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+          content: Text(
+            perm.reason ?? 'Unable to verify activation status from server.',
+            style: const TextStyle(color: Colors.white70, fontSize: 13, height: 1.45),
+          ),
+          actions: [
+            if (perm.offlineBlocked)
+              TextButton(
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  _showQuotaExceededDialog();
+                },
+                child: const Text('Upgrade Pro', style: TextStyle(color: Color(0xFF00E5FF))),
+              ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF00E5FF),
+                foregroundColor: Colors.black,
+              ),
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+      return false;
+    } finally {
+      if (mounted) {
+        setState(() => _isVerifyingRemotePermission = false);
+      }
+    }
+  }
+
+  Future<bool> _startCompression(VideoTask task) async {
+    if (!await _verifyLivePermissionBeforeSlim()) {
+      return false;
+    }
+
     // Re-verify adaptive bitrate right before compressing
     task.targetBitrateKbps = _getBitrateForPreset(
       task.preset,
@@ -528,17 +636,17 @@ class _HomeScreenState extends State<HomeScreen> {
       sceneComplexity: task.sceneComplexity,
     );
 
-    // Enforce 10 TB Annual Limit or Trial Limit
+    // Enforce Annual License Limit or Trial Limit
     if (_quotaService.isQuotaExceeded) {
       _showQuotaExceededDialog();
-      return;
+      return false;
     }
 
     // Pre-flight check: Trial mode cannot start a file that exceeds the remaining trial quota
     if (_quotaService.isTrialMode &&
         (_quotaService.totalBytesSlimmed + task.inputFileSize > _quotaService.currentTrialLimitBytes)) {
       _showQuotaExceededDialog();
-      return;
+      return false;
     }
 
     setState(() {
@@ -641,6 +749,12 @@ class _HomeScreenState extends State<HomeScreen> {
         outputBytes: outSize,
         clientId: clientId,
       );
+
+      // For single-file slimming (not part of Slim All batch), prompt immediately upon completion
+      if (!_isProcessingBatch && mounted) {
+        await _showPostSlimCompletionDialog([task]);
+      }
+      return true;
     } on QuotaHardLimitExceededException catch (_) {
       if (mounted) {
         setState(() {
@@ -654,10 +768,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
         // If license was activated, automatically continue / restart slimming!
         if (_quotaService.isLicenseActivated && mounted) {
-          _startCompression(task);
+          return await _startCompression(task);
         }
       }
-      return;
+      return false;
     } catch (e) {
       if (mounted) {
         final isCancel = e.toString().contains('cancelled by user') || _isBatchCancelled;
@@ -672,6 +786,7 @@ class _HomeScreenState extends State<HomeScreen> {
           }
         });
       }
+      return false;
     }
   }
 
@@ -710,6 +825,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _startAllPending() async {
     _isBatchCancelled = false;
+    if (!await _verifyLivePermissionBeforeSlim()) {
+      return;
+    }
     if (_quotaService.isQuotaExceeded) {
       _showQuotaExceededDialog();
       return;
@@ -738,16 +856,180 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     }
 
+    final completedInBatch = <VideoTask>[];
     for (final task in _tasks) {
       if (_isBatchCancelled) break;
       if (task.status == TaskStatus.idle || task.status == TaskStatus.error) {
-        await _startCompression(task);
+        final succeeded = await _startCompression(task);
+        if (succeeded) {
+          completedInBatch.add(task);
+        }
         if (_isBatchCancelled) break;
       }
     }
 
     if (mounted) {
       setState(() => _isProcessingBatch = false);
+      if (!_isBatchCancelled && completedInBatch.isNotEmpty) {
+        await _showPostSlimCompletionDialog(completedInBatch);
+      }
+    }
+  }
+
+  String _formatBytesCompact(int bytes) {
+    if (bytes >= 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+    }
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+  }
+
+  Future<void> _showPostSlimCompletionDialog(List<VideoTask> completedTasks) async {
+    final eligible = completedTasks
+        .where((t) => !t.isOriginalTrashed && File(t.inputPath).existsSync())
+        .toList();
+    if (eligible.isEmpty || !mounted) return;
+
+    final isBatch = eligible.length > 1;
+    final totalInputBytes = eligible.fold<int>(0, (sum, t) => sum + t.inputFileSize);
+    final totalOutputBytes = eligible.fold<int>(0, (sum, t) => sum + (t.outputFileSize ?? 0));
+    final savedBytes = max(0, totalInputBytes - totalOutputBytes);
+    final savedPct = totalInputBytes > 0 ? (savedBytes / totalInputBytes * 100.0) : 0.0;
+
+    final deleteOriginals = await showDialog<bool>(
+      context: context,
+      barrierDismissible: true,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF161B22),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: const BorderSide(color: Color(0xFF00E676), width: 1.2),
+        ),
+        title: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(6),
+              decoration: BoxDecoration(
+                color: const Color(0xFF00E676).withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: const Icon(Icons.check_circle_rounded, color: Color(0xFF00E676), size: 22),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                isBatch
+                    ? 'Slimming Complete (${eligible.length} Videos)'
+                    : 'Video Slimming Complete',
+                style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFF0D1117),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFF30363D)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    isBatch ? '${eligible.length} videos slimmed & verified' : eligible.first.fileName,
+                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 13),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Original: ${_formatBytesCompact(totalInputBytes)}  ➔  Slimmed: ${_formatBytesCompact(totalOutputBytes)}',
+                    style: const TextStyle(color: Color(0xFF00E5FF), fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Space Saved: ${_formatBytesCompact(savedBytes)} (${savedPct.toStringAsFixed(0)}% reduction)',
+                    style: const TextStyle(color: Color(0xFF00E676), fontSize: 12, fontWeight: FontWeight.bold),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              isBatch
+                  ? 'All queued videos have been slimmed and verified. Do you want to delete the ${eligible.length} original video files to free up storage space, or keep both?'
+                  : 'Your video has been slimmed and verified. Do you want to delete the original video file to free up storage space, or keep both?',
+              style: const TextStyle(color: Colors.white70, fontSize: 13, height: 1.4),
+            ),
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(9),
+              decoration: BoxDecoration(
+                color: Colors.amber.withValues(alpha: 0.1),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.amber.withValues(alpha: 0.3)),
+              ),
+              child: const Text(
+                'Note: Deleting moves the original file(s) safely to your system Trash / Recycle Bin so you can recover them if needed.',
+                style: TextStyle(color: Colors.amberAccent, fontSize: 11),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          OutlinedButton.icon(
+            style: OutlinedButton.styleFrom(
+              foregroundColor: const Color(0xFF00E5FF),
+              side: const BorderSide(color: Color(0xFF00E5FF)),
+            ),
+            onPressed: () => Navigator.pop(ctx, false),
+            icon: const Icon(Icons.file_copy_outlined, size: 16),
+            label: const Text('Keep Both'),
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.redAccent,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            icon: const Icon(Icons.delete_outline, size: 16),
+            label: Text(isBatch ? 'Delete Originals (${eligible.length})' : 'Delete Original'),
+          ),
+        ],
+      ),
+    );
+
+    if (deleteOriginals == true) {
+      int trashedCount = 0;
+      for (final t in eligible) {
+        final ok = await _engine.moveToTrash(t.inputPath);
+        if (ok) {
+          trashedCount++;
+          if (mounted) {
+            setState(() {
+              t.isOriginalTrashed = true;
+            });
+          }
+        }
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              trashedCount == eligible.length
+                  ? (isBatch
+                      ? 'Moved all $trashedCount original video(s) to Trash safely.'
+                      : 'Original video moved to Trash safely.')
+                  : 'Moved $trashedCount of ${eligible.length} original video(s) to Trash.',
+            ),
+            backgroundColor: trashedCount > 0 ? const Color(0xFF00E676) : Colors.orange,
+          ),
+        );
+      }
     }
   }
 
@@ -1226,8 +1508,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
     return Tooltip(
       message: isTrial
-          ? 'Free Trial: $displayUsage (Click to Scan UPI QR & Activate 10 TB)'
-          : '10 TB Annual License: $displayUsage (${_quotaService.formattedRemaining})',
+          ? 'Free Trial: $displayUsage (Click to Upgrade to Pro Studio)'
+          : 'Pro Studio License: $displayUsage (${_quotaService.formattedRemaining})',
       child: InkWell(
         onTap: () {
           _showQuotaExceededDialog();
@@ -1294,7 +1576,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     borderRadius: BorderRadius.circular(4),
                   ),
                   child: const Text(
-                    'BUY 10 TB',
+                    'UPGRADE PRO',
                     style: TextStyle(
                       color: Color(0xFF00E5FF),
                       fontSize: 8.5,
@@ -1382,8 +1664,6 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _showGoogleSignInModal() {
-    final emailCtrl = TextEditingController();
-    final licCtrl = TextEditingController();
     bool isSubmitting = false;
 
     showDialog(
@@ -1397,7 +1677,7 @@ class _HomeScreenState extends State<HomeScreen> {
               Icon(Icons.verified_user_rounded, color: Color(0xFF00E5FF), size: 22),
               SizedBox(width: 8),
               Text(
-                'Connect Google Account',
+                'Sign in with Google',
                 style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
               ),
             ],
@@ -1408,9 +1688,9 @@ class _HomeScreenState extends State<HomeScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  'Connecting your Google account links your quota and 10 TB license across all your PCs (office workstation, field laptop, or new PC).',
-                  style: TextStyle(color: Colors.white70, fontSize: 12, height: 1.5),
+                Text(
+                  'Sign in with your Google account to verify your active Studio Cloud plan or track your ${_quotaService.trialLimitGb.toStringAsFixed(0)} GB trial across PCs.',
+                  style: const TextStyle(color: Colors.white70, fontSize: 12, height: 1.5),
                 ),
                 const SizedBox(height: 18),
 
@@ -1435,7 +1715,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               if (profile != null && mounted) {
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   SnackBar(
-                                    content: Text('Signed in as ${profile.email}. Quota synced across PCs!'),
+                                    content: Text('Signed in as ${profile.email}. Account plan synced!'),
                                     backgroundColor: const Color(0xFF00E676),
                                   ),
                                 );
@@ -1456,156 +1736,9 @@ class _HomeScreenState extends State<HomeScreen> {
                       errorBuilder: (_, __, ___) => const Icon(Icons.login, size: 18, color: Colors.black87),
                     ),
                     label: Text(
-                      isSubmitting ? 'Waiting for browser sign-in...' : 'Sign in with Google in Browser',
+                      isSubmitting ? 'Waiting for browser sign-in...' : 'Sign in with Google',
                       style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                     ),
-                  ),
-                ),
-
-                const SizedBox(height: 16),
-                const Row(
-                  children: [
-                    Expanded(child: Divider(color: Color(0xFF30363D))),
-                    Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 10),
-                      child: Text('OR LINK BY EMAIL', style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
-                    ),
-                    Expanded(child: Divider(color: Color(0xFF30363D))),
-                  ],
-                ),
-                const SizedBox(height: 12),
-
-                TextField(
-                  controller: emailCtrl,
-                  style: const TextStyle(color: Colors.white, fontSize: 13),
-                  decoration: InputDecoration(
-                    hintText: 'name@gmail.com',
-                    hintStyle: const TextStyle(color: Colors.white30, fontSize: 13),
-                    filled: true,
-                    fillColor: const Color(0xFF0D1117),
-                    prefixIcon: const Icon(Icons.email_outlined, color: Colors.white54, size: 18),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFF30363D))),
-                    enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFF30363D))),
-                    focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFF00E5FF))),
-                  ),
-                ),
-                const SizedBox(height: 12),
-
-                SizedBox(
-                  width: double.infinity,
-                  height: 40,
-                  child: OutlinedButton(
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: const Color(0xFF00E5FF),
-                      side: const BorderSide(color: Color(0xFF00E5FF)),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                    ),
-                    onPressed: isSubmitting
-                        ? null
-                        : () async {
-                            final email = emailCtrl.text.trim();
-                            if (!email.contains('@')) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(content: Text('Please enter a valid Google email address'), backgroundColor: Colors.orange),
-                              );
-                              return;
-                            }
-                            setModalState(() => isSubmitting = true);
-                            final clientId = _activation?.clientId ?? await KeychainService().getClientId() ?? '';
-                            final profile = await _authService.signInWithGoogle(
-                              hardwareClientId: clientId,
-                              preferredEmail: email,
-                            );
-                            if (ctx.mounted) Navigator.pop(ctx);
-                            if (profile != null && mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text('Connected to ${profile.email}! Quota linked.'),
-                                  backgroundColor: const Color(0xFF00E676),
-                                ),
-                              );
-                            }
-                          },
-                    child: const Text('Link Google Email & Restore License', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
-                  ),
-                ),
-
-                const SizedBox(height: 16),
-                const Row(
-                  children: [
-                    Expanded(child: Divider(color: Color(0xFF30363D))),
-                    Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 10),
-                      child: Text('OR REDEEM LICENSE KEY', style: TextStyle(color: Colors.white38, fontSize: 10, fontWeight: FontWeight.bold)),
-                    ),
-                    Expanded(child: Divider(color: Color(0xFF30363D))),
-                  ],
-                ),
-                const SizedBox(height: 12),
-
-                TextField(
-                  controller: licCtrl,
-                  textCapitalization: TextCapitalization.characters,
-                  style: const TextStyle(color: Colors.white, fontSize: 13, letterSpacing: 1.0, fontFamily: 'monospace'),
-                  decoration: InputDecoration(
-                    hintText: 'LIC-XXXXXXXXXXXX',
-                    hintStyle: const TextStyle(color: Colors.white30, fontSize: 13),
-                    filled: true,
-                    fillColor: const Color(0xFF0D1117),
-                    prefixIcon: const Icon(Icons.vpn_key_outlined, color: Colors.white54, size: 18),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFF30363D))),
-                    enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFF30363D))),
-                    focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Color(0xFF00E676))),
-                  ),
-                ),
-                const SizedBox(height: 12),
-
-                SizedBox(
-                  width: double.infinity,
-                  height: 40,
-                  child: OutlinedButton(
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: const Color(0xFF00E676),
-                      side: const BorderSide(color: Color(0xFF00E676)),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                    ),
-                    onPressed: isSubmitting
-                        ? null
-                        : () async {
-                            final rawKey = licCtrl.text.trim();
-                            if (rawKey.isEmpty) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(content: Text('Please enter your license key from invoice/receipt'), backgroundColor: Colors.orange),
-                              );
-                              return;
-                            }
-                            setModalState(() => isSubmitting = true);
-                            final clientId = _activation?.clientId ?? await KeychainService().getClientId() ?? '';
-                            final success = await _quotaService.redeemLicenseKey(
-                              licenseKey: rawKey,
-                              clientId: clientId,
-                            );
-                            if (ctx.mounted) Navigator.pop(ctx);
-                            if (mounted) {
-                              if (success) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: Text('License $rawKey redeemed! 10 TB unlocked.'),
-                                    backgroundColor: const Color(0xFF00E676),
-                                  ),
-                                );
-                                _checkActivation();
-                              } else {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content: Text('Invalid or inactive license key. Please check your invoice.'),
-                                    backgroundColor: Colors.redAccent,
-                                  ),
-                                );
-                              }
-                            }
-                          },
-                    child: const Text('Redeem License Key (10 TB)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                   ),
                 ),
               ],
@@ -1673,9 +1806,23 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
               const SizedBox(height: 16),
-              _dialogInfoRow('Account Plan', _quotaService.isLicenseActivated ? 'Pro Studio 10 TB (Active ✅)' : 'Free Trial (${_quotaService.trialLimitGb.toStringAsFixed(0)} GB)'),
+              _dialogInfoRow(
+                'Account Plan',
+                _quotaService.isLicenseActivated
+                    ? '${_quotaService.activePlanName ?? 'Pro Studio ${_quotaService.quotaLimitTb.toStringAsFixed(0)} TB'} (Active ✅)'
+                    : (_quotaService.isLicenseExpired
+                        ? 'Plan Expired — Recharge Required'
+                        : 'Free Trial (${_quotaService.trialLimitGb.toStringAsFixed(0)} GB)'),
+              ),
+              if (_quotaService.isLicenseActivated && _quotaService.licenseExpiresAt != null) ...[
+                const Divider(color: Color(0xFF21262D)),
+                _dialogInfoRow(
+                  'Plan Valid Until',
+                  '${_quotaService.licenseExpiresAt!.toLocal().year}-${_quotaService.licenseExpiresAt!.toLocal().month.toString().padLeft(2, '0')}-${_quotaService.licenseExpiresAt!.toLocal().day.toString().padLeft(2, '0')}',
+                ),
+              ],
               const Divider(color: Color(0xFF21262D)),
-              _dialogInfoRow('Active Seats', '${_quotaService.activeSeats.length} / ${_quotaService.maxSeats} Workstations (Cap: 2 PCs)'),
+              _dialogInfoRow('Active Seats', '${_quotaService.activeSeats.length} / ${_quotaService.maxSeats} Workstation'),
               const Divider(color: Color(0xFF21262D)),
               _dialogInfoRow('Total Slimmed', _quotaService.isTrialMode ? '${_quotaService.trialUsedGb.toStringAsFixed(2)} GB / ${_quotaService.trialLimitGb.toStringAsFixed(0)} GB' : '${_quotaService.totalTbSlimmed.toStringAsFixed(2)} TB / ${_quotaService.quotaLimitTb.toStringAsFixed(0)} TB'),
               const Divider(color: Color(0xFF21262D)),
@@ -2155,6 +2302,38 @@ class _HomeScreenState extends State<HomeScreen> {
               );
             },
           ),
+          // T&C / Policy pill
+          Tooltip(
+            message: 'View Slim4K Terms & Conditions',
+            child: InkWell(
+              onTap: () => showSlim4KTermsDialog(context),
+              borderRadius: BorderRadius.circular(20),
+              child: Container(
+                margin: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF161B22),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: const Color(0xFF30363D)),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.gavel_rounded, size: 13, color: Color(0xFF00E5FF)),
+                    SizedBox(width: 4),
+                    Text(
+                      'T&C',
+                      style: TextStyle(
+                        color: Colors.white70,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
           const SizedBox(width: 8),
         ]
       ),
@@ -2210,7 +2389,9 @@ class _HomeScreenState extends State<HomeScreen> {
                           foregroundColor: _isProcessingBatch ? Colors.white : Colors.black,
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                         ),
-                        onPressed: _isProcessingBatch ? _stopAllProcessing : _startAllPending,
+                        onPressed: _isProcessingBatch
+                            ? _stopAllProcessing
+                            : (_isAnyTaskCompressing ? null : _startAllPending),
                         icon: _isProcessingBatch
                             ? const Icon(Icons.stop_circle_rounded, size: 20)
                             : const Icon(Icons.flash_on),
@@ -2385,7 +2566,9 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             onPressed: _tasks.isEmpty
                 ? null
-                : (_isProcessingBatch ? _stopAllProcessing : _startAllPending),
+                : (_isProcessingBatch
+                    ? _stopAllProcessing
+                    : (_isAnyTaskCompressing ? null : _startAllPending)),
             icon: _isProcessingBatch
                 ? const Icon(Icons.stop_circle_rounded, size: 20)
                 : const Icon(Icons.flash_on),
@@ -2647,7 +2830,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
               final String quotaTitle = isTrial
                   ? (isExceeded ? 'FREE TRIAL LIMIT EXCEEDED (${limitGb.toStringAsFixed(0)} GB)' : 'FREE TRIAL DATA CONSUMED (${limitGb.toStringAsFixed(0)} GB LIMIT)')
-                  : 'ANNUAL SLIMMER QUOTA (10 TB LICENSE)';
+                  : 'PRO STUDIO QUOTA (${limitTb.toStringAsFixed(0)} TB LICENSE)';
 
               final String usageText = isTrial
                   ? '${usedGb.toStringAsFixed(2)} GB / ${limitGb.toStringAsFixed(1)} GB (${usedPercentage.toStringAsFixed(1)}%)'
@@ -2932,7 +3115,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                     onPressed: _isProcessingBatch
                         ? _stopAllProcessing
-                        : isDone
+                        : (isDone || _isAnyTaskCompressing)
                             ? null
                             : _startAllPending,
                     icon: Icon(
@@ -3114,7 +3297,9 @@ class _HomeScreenState extends State<HomeScreen> {
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
                   ),
-                  onPressed: _isProcessingBatch ? _stopAllProcessing : _startAllPending,
+                  onPressed: _isProcessingBatch
+                      ? _stopAllProcessing
+                      : (_isAnyTaskCompressing ? null : _startAllPending),
                   icon: Icon(_isProcessingBatch ? Icons.stop_circle_rounded : Icons.bolt, size: 14),
                   label: Text(
                     _isProcessingBatch ? 'Stop Slimming' : 'Slim All ($pendingTasks)',
@@ -3123,11 +3308,19 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               const SizedBox(width: 8),
               TextButton(
-                onPressed: () => setState(() {
-                  _tasks.clear();
-                  _projectScanResult = null;
-                }),
-                child: const Text('Clear All', style: TextStyle(color: Colors.redAccent, fontSize: 12)),
+                onPressed: _isAnyTaskCompressing
+                    ? null
+                    : () => setState(() {
+                          _tasks.clear();
+                          _projectScanResult = null;
+                        }),
+                child: Text(
+                  'Clear All',
+                  style: TextStyle(
+                    color: _isAnyTaskCompressing ? Colors.white24 : Colors.redAccent,
+                    fontSize: 12,
+                  ),
+                ),
               ),
             ],
           ),
@@ -3350,8 +3543,17 @@ class _HomeScreenState extends State<HomeScreen> {
               const SizedBox(width: 8),
               if (task.status == TaskStatus.idle)
                 IconButton(
-                  icon: const Icon(Icons.play_arrow, color: Color(0xFF00E5FF), size: 20),
-                  onPressed: () => _startCompression(task),
+                  tooltip: _isAnyTaskCompressing
+                      ? 'Disabled while slimming is in progress'
+                      : 'Slim this video',
+                  icon: Icon(
+                    Icons.play_arrow,
+                    color: _isAnyTaskCompressing
+                        ? Colors.white24
+                        : const Color(0xFF00E5FF),
+                    size: 20,
+                  ),
+                  onPressed: _isAnyTaskCompressing ? null : () => _startCompression(task),
                 )
               else if (task.status == TaskStatus.compressing)
                 IconButton(

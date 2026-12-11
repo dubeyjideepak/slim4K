@@ -1023,8 +1023,9 @@ class CompressionEngine {
       }
     } else if (Platform.isWindows) {
       try {
+        final safeWinPath = filePath.replaceAll("'", "''");
         final psCommand =
-            '''Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('$filePath','OnlyErrorDialogs','SendToRecycleBin')''';
+            '''Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('$safeWinPath','OnlyErrorDialogs','SendToRecycleBin')''';
         final result = await Process.run('powershell', ['-NoProfile', '-Command', psCommand]);
         return result.exitCode == 0;
       } catch (e) {

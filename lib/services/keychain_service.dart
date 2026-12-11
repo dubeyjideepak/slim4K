@@ -18,6 +18,7 @@ class KeychainService {
   // Storage Keys
   static const String keyClientId = 'slim4k_client_id';
   static const String keyBytesSlimmed = 'slim4k_bytes_slimmed';
+  static const String keyPcTrialBytesSlimmed = 'slim4k_pc_trial_bytes';
   static const String keyBytesSaved = 'slim4k_bytes_saved';
   static const String keyFilesSlimmed = 'slim4k_files_slimmed';
   static const String keyQuotaLimitBytes = 'slim4k_quota_limit_bytes';
@@ -127,6 +128,13 @@ class KeychainService {
   }
 
   Future<void> setBytesSlimmed(int bytes) => write(keyBytesSlimmed, bytes.toString());
+
+  Future<int?> getPcTrialBytesSlimmed() async {
+    final str = await read(keyPcTrialBytesSlimmed);
+    return str != null ? int.tryParse(str) : null;
+  }
+
+  Future<void> setPcTrialBytesSlimmed(int bytes) => write(keyPcTrialBytesSlimmed, bytes.toString());
 
   Future<int?> getBytesSaved() async {
     final str = await read(keyBytesSaved);

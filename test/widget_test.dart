@@ -62,6 +62,31 @@ void main() {
     expect(find.text('Check Status & Re-activate'), findsOneWidget);
   });
 
+  testWidgets('ActivationLockWidget shows custom admin block reason when deactivated', (WidgetTester tester) async {
+    final blocked = ClientActivation(
+      appId: 'slim4k',
+      clientId: 'c_blocked_user',
+      platform: 'windows',
+      isActive: false,
+      lastHeartbeat: DateTime.now(),
+      firstRegisteredAt: DateTime.now(),
+      status: ActivationStatus.deactivatedAdmin,
+      deactivationReason: 'Account paused from Firestore admin console.',
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ActivationLockWidget(
+          activation: blocked,
+          onReactivated: () {},
+        ),
+      ),
+    );
+
+    expect(find.text('App Deactivated'), findsOneWidget);
+    expect(find.text('Account paused from Firestore admin console.'), findsOneWidget);
+  });
+
   test('VideoTask size formatting and ROI calculations', () {
     final task = VideoTask(
       id: 'test_1',

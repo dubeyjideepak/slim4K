@@ -26,7 +26,7 @@ class AppUpdateService {
   factory AppUpdateService() => _instance;
   AppUpdateService._internal();
 
-  static const String currentAppVersion = '1.0.10';
+  static const String currentAppVersion = '1.0.11';
 
   AppUpdateInfo? _cachedUpdateInfo;
   AppUpdateInfo? get cachedUpdateInfo => _cachedUpdateInfo;
@@ -185,12 +185,16 @@ class AppUpdateService {
       await Future.delayed(const Duration(milliseconds: 600));
 
       if (!kIsWeb && Platform.isWindows) {
-        // Launch Inno Setup installer detached, and close Slim4K to allow file overwrites
-        await Process.start(
-          installerToRun.path,
-          [],
-          mode: ProcessStartMode.detached,
-        );
+        // Use PowerShell Start-Process (ShellExecute) so UAC elevation works without OS Error 740
+        final escapedPath = installerToRun.path.replaceAll("'", "''");
+        final res = await Process.run('powershell', [
+          '-NoProfile',
+          '-Command',
+          "Start-Process -FilePath '$escapedPath'",
+        ]);
+        if (res.exitCode != 0) {
+          throw Exception('Installer launch failed (${res.exitCode}): ${res.stderr}');
+        }
         exit(0);
       } else if (!kIsWeb && Platform.isMacOS) {
         await Process.run('open', [installerToRun.path]);

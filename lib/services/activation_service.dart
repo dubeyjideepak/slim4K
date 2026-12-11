@@ -5,8 +5,35 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import '../models/app_activation.dart';
+import 'auth_service.dart';
 import 'keychain_service.dart';
 import 'quota_service.dart';
+
+class SlimPermissionResult {
+  final bool allowed;
+  final bool lockApp;
+  final bool offlineBlocked;
+  final String? reason;
+
+  const SlimPermissionResult({
+    required this.allowed,
+    this.lockApp = false,
+    this.offlineBlocked = false,
+    this.reason,
+  });
+}
+
+class _RemoteDocSnapshot {
+  final bool reachable;
+  final int statusCode;
+  final Map<String, dynamic>? fields;
+
+  const _RemoteDocSnapshot({
+    required this.reachable,
+    required this.statusCode,
+    this.fields,
+  });
+}
 
 class ActivationService {
   static final ActivationService _instance = ActivationService._internal();
@@ -19,6 +46,58 @@ class ActivationService {
 
   ClientActivation? _currentActivation;
   ClientActivation? get currentActivation => _currentActivation;
+  bool _hasVerifiedOnlineThisSession = false;
+  bool get hasVerifiedOnlineThisSession => _hasVerifiedOnlineThisSession;
+
+  String? _extractBlockReason(Map<String, dynamic>? fields, {bool checkGlobalLock = false}) {
+    if (fields == null) return null;
+    if (checkGlobalLock) {
+      final globalBlocked = fields['slimming_disabled']?['booleanValue'] == true ||
+          fields['maintenance_lock']?['booleanValue'] == true;
+      if (globalBlocked) {
+        return fields['maintenance_message']?['stringValue']?.toString().trim().isNotEmpty == true
+            ? fields['maintenance_message']!['stringValue']!.toString().trim()
+            : (fields['block_reason']?['stringValue']?.toString().trim().isNotEmpty == true
+                ? fields['block_reason']!['stringValue']!.toString().trim()
+                : 'Slimming service is temporarily paused by administrator.');
+      }
+      return null;
+    }
+
+    final isExplicitlyInactive = fields['is_active']?['booleanValue'] == false;
+    final isBlockedFlag = fields['blocked']?['booleanValue'] == true ||
+        fields['slimming_disabled']?['booleanValue'] == true;
+    if (isExplicitlyInactive || isBlockedFlag) {
+      final customReason = fields['block_reason']?['stringValue']?.toString().trim() ??
+          fields['deactivation_reason']?['stringValue']?.toString().trim();
+      return (customReason != null && customReason.isNotEmpty)
+          ? customReason
+          : 'Access suspended by administrator.';
+    }
+    return null;
+  }
+
+  Future<_RemoteDocSnapshot> _fetchDocSnapshot(HttpClient client, String docId) async {
+    try {
+      final uri = Uri.parse(
+        'https://firestore.googleapis.com/v1/projects/$projectId/databases/(default)/documents/apps/$appId/clients/$docId?key=$apiKey',
+      );
+      final req = await client.getUrl(uri);
+      final resp = await req.close();
+      final body = await utf8.decoder.bind(resp).join();
+      if (resp.statusCode == 200) {
+        final doc = jsonDecode(body) as Map<String, dynamic>;
+        return _RemoteDocSnapshot(
+          reachable: true,
+          statusCode: 200,
+          fields: doc['fields'] as Map<String, dynamic>?,
+        );
+      }
+      return _RemoteDocSnapshot(reachable: true, statusCode: resp.statusCode);
+    } catch (_) {
+      return const _RemoteDocSnapshot(reachable: false, statusCode: 0);
+    }
+  }
 
   String get currentPlatform {
     if (kIsWeb) return 'web';
@@ -167,52 +246,47 @@ class ActivationService {
 
     try {
       final client = HttpClient();
-      client.connectionTimeout = const Duration(seconds: 10);
+      client.connectionTimeout = const Duration(seconds: 8);
 
-      // Endpoint 1: apps/{appId}/clients/{clientId}
-      final clientUri = Uri.parse(
-        'https://firestore.googleapis.com/v1/projects/$projectId/databases/(default)/documents/apps/$appId/clients/${activation.clientId}?key=$apiKey',
-      );
+      final user = AuthService().currentUser;
+      final futures = <Future<_RemoteDocSnapshot>>[
+        _fetchDocSnapshot(client, activation.clientId),
+        _fetchDocSnapshot(client, 'global_pricing'),
+        if (user != null && user.isValid)
+          _fetchDocSnapshot(client, 'user_${AuthService.emailToDocId(user.email)}'),
+      ];
+      final snapshots = await Future.wait(futures);
+      final clientSnap = snapshots[0];
+      final globalSnap = snapshots[1];
+      final userSnap = snapshots.length > 2 ? snapshots[2] : null;
 
-      // Check if document exists on Firestore
-      final getReq = await client.getUrl(clientUri);
-      final getResp = await getReq.close();
-      final getBody = await utf8.decoder.bind(getResp).join();
+      if (clientSnap.reachable || globalSnap.reachable) {
+        _hasVerifiedOnlineThisSession = true;
 
-      if (getResp.statusCode == 404) {
-        // Document doesn't exist yet on Firestore -> Register new client with is_active = true
-        await _registerNewClientOnFirestore(client, activation);
-        activation.isActive = true;
-        activation.status = ActivationStatus.active;
-        activation.lastHeartbeat = DateTime.now();
-        await _saveLocalActivation(activation);
-        client.close();
-        return activation;
-      }
+        final blockReason = _extractBlockReason(globalSnap.fields, checkGlobalLock: true) ??
+            _extractBlockReason(clientSnap.fields) ??
+            _extractBlockReason(userSnap?.fields);
 
-      if (getResp.statusCode == 200) {
-        final doc = jsonDecode(getBody) as Map<String, dynamic>;
-        final fields = doc['fields'] as Map<String, dynamic>? ?? {};
-
-        final bool remoteIsActive = fields['is_active']?['booleanValue'] ?? true;
-
-        // RULE 1: Admin deactivated directly in Firebase Console
-        if (!remoteIsActive) {
+        if (blockReason != null) {
           activation.isActive = false;
           activation.status = ActivationStatus.deactivatedAdmin;
-          activation.deactivationReason = 'License suspended by administrator';
+          activation.deactivationReason = blockReason;
           await _saveLocalActivation(activation);
           _currentActivation = activation;
           client.close();
           return activation;
         }
 
-        // RULE 2: Client is active on Firestore -> update daily heartbeat to Firestore
-        final now = DateTime.now();
-        await _sendHeartbeatToFirestore(client, activation.clientId, now);
+        if (clientSnap.statusCode == 404) {
+          // Document doesn't exist yet on Firestore -> Register new client with is_active = true
+          await _registerNewClientOnFirestore(client, activation);
+        } else if (clientSnap.statusCode == 200) {
+          // Client is active on Firestore -> update daily heartbeat to Firestore
+          await _sendHeartbeatToFirestore(client, activation.clientId, DateTime.now());
+        }
 
         activation.isActive = true;
-        activation.lastHeartbeat = now;
+        activation.lastHeartbeat = DateTime.now();
         activation.status = ActivationStatus.active;
         activation.deactivationReason = null;
         await _saveLocalActivation(activation);
@@ -228,17 +302,25 @@ class ActivationService {
     }
 
     // OFFLINE FALLBACK LOGIC
-    // Compare current time with local lastHeartbeat
+    // Free Trial allows at most 24 hours offline; Paid Commercial Licenses keep 15-day offline grace.
+    final isTrial = !QuotaService().isLicenseActivated;
     final localDaysOffline = activation.daysSinceLastHeartbeat;
+    final localHoursOffline = max(0, DateTime.now().difference(activation.lastHeartbeat).inHours);
 
     if (!activation.isActive) {
       activation.status = ActivationStatus.deactivatedAdmin;
-    } else if (localDaysOffline >= 15) {
+    } else if (isTrial && localHoursOffline >= 24) {
+      activation.isActive = false;
+      activation.status = ActivationStatus.deactivatedExpired;
+      activation.deactivationReason =
+          'Free trial offline limit (24 hours) exceeded. Please connect to the internet to verify.';
+      await _saveLocalActivation(activation);
+    } else if (!isTrial && localDaysOffline >= 15) {
       activation.isActive = false;
       activation.status = ActivationStatus.deactivatedExpired;
       activation.deactivationReason = 'Offline for $localDaysOffline days (15-day limit exceeded)';
       await _saveLocalActivation(activation);
-    } else if (localDaysOffline >= 1) {
+    } else if (!isTrial && localDaysOffline >= 1) {
       // Disconnected for more than 1 day but less than 15 days -> Offline Grace
       activation.status = ActivationStatus.offlineGrace;
     } else {
@@ -246,6 +328,111 @@ class ActivationService {
     }
 
     return activation;
+  }
+
+  /// Live pre-slim permission gate checked immediately before starting any single video or batch.
+  /// - Blocks immediately if Firestore disables `clientId`, `user_{email}`, or `global_pricing`.
+  /// - Requires live online connectivity for unactivated Free Trial runs.
+  /// - Preserves 15-day offline grace for paid Commercial Studio Licenses.
+  Future<SlimPermissionResult> verifyLiveSlimPermission() async {
+    final activation = _currentActivation ?? await loadOrCreateLocalActivation();
+    final user = AuthService().currentUser;
+
+    try {
+      final client = HttpClient();
+      client.connectionTimeout = const Duration(seconds: 4);
+
+      final futures = <Future<_RemoteDocSnapshot>>[
+        _fetchDocSnapshot(client, activation.clientId),
+        _fetchDocSnapshot(client, 'global_pricing'),
+        if (user != null && user.isValid)
+          _fetchDocSnapshot(client, 'user_${AuthService.emailToDocId(user.email)}'),
+      ];
+      final snapshots = await Future.wait(futures);
+      client.close();
+
+      final clientSnap = snapshots[0];
+      final globalSnap = snapshots[1];
+      final userSnap = snapshots.length > 2 ? snapshots[2] : null;
+      final anyReachable = clientSnap.reachable || globalSnap.reachable || (userSnap?.reachable ?? false);
+
+      if (anyReachable) {
+        _hasVerifiedOnlineThisSession = true;
+
+        final globalBlock = _extractBlockReason(globalSnap.fields, checkGlobalLock: true);
+        if (globalBlock != null) {
+          final isMaintenanceLock = globalSnap.fields?['maintenance_lock']?['booleanValue'] == true;
+          if (isMaintenanceLock) {
+            activation.isActive = false;
+            activation.status = ActivationStatus.deactivatedAdmin;
+            activation.deactivationReason = globalBlock;
+            await _saveLocalActivation(activation);
+            _currentActivation = activation;
+          }
+          return SlimPermissionResult(
+            allowed: false,
+            lockApp: isMaintenanceLock,
+            reason: globalBlock,
+          );
+        }
+
+        final accountBlock = _extractBlockReason(clientSnap.fields) ?? _extractBlockReason(userSnap?.fields);
+        if (accountBlock != null) {
+          activation.isActive = false;
+          activation.status = ActivationStatus.deactivatedAdmin;
+          activation.deactivationReason = accountBlock;
+          await _saveLocalActivation(activation);
+          _currentActivation = activation;
+          return SlimPermissionResult(
+            allowed: false,
+            lockApp: true,
+            reason: accountBlock,
+          );
+        }
+
+        // Sync live quota/trial limit changes so admin quota revocations stop slimming right away
+        await QuotaService().refreshLiveStatus(clientId: activation.clientId, user: user);
+
+        activation.isActive = true;
+        activation.lastHeartbeat = DateTime.now();
+        activation.status = ActivationStatus.active;
+        activation.deactivationReason = null;
+        await _saveLocalActivation(activation);
+        _currentActivation = activation;
+
+        return const SlimPermissionResult(allowed: true);
+      }
+    } catch (e) {
+      debugPrint('Pre-slim online verification error: $e');
+    }
+
+    // Offline fallback at slim start:
+    // Unactivated Free Trial users require an active internet check before slimming.
+    if (!QuotaService().isLicenseActivated) {
+      return const SlimPermissionResult(
+        allowed: false,
+        offlineBlocked: true,
+        reason:
+            'Internet connection is required to verify your Free Trial before slimming. Paid Commercial Licenses work offline for up to 15 days.',
+      );
+    }
+
+    // Paid Commercial License keeps 15-day offline grace
+    if (!activation.isActive || activation.daysSinceLastHeartbeat >= 15) {
+      final wasInactive = !activation.isActive;
+      activation.isActive = false;
+      activation.status =
+          wasInactive ? ActivationStatus.deactivatedAdmin : ActivationStatus.deactivatedExpired;
+      await _saveLocalActivation(activation);
+      _currentActivation = activation;
+      return SlimPermissionResult(
+        allowed: false,
+        lockApp: true,
+        reason: activation.deactivationReason ?? 'Offline limit exceeded. Connect to internet to verify.',
+      );
+    }
+
+    return const SlimPermissionResult(allowed: true);
   }
 
   /// Registers a brand new client on Firestore with is_active = true

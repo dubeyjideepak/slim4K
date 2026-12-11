@@ -8,6 +8,52 @@ import '../models/user_profile.dart';
 import 'auth_service.dart';
 import 'keychain_service.dart';
 
+/// Dynamic commercial studio plan fetched from Firestore `global_pricing.plans`
+class StudioPlan {
+  final String id;
+  final String name;
+  final String badge;
+  final double quotaTb;
+  final int validityDays;
+  final String validityLabel;
+  final int amount;
+  final int discountedAmount;
+  final int originalAmount;
+  final String cashfreeUrl;
+  final String cashfreeOfferUrl;
+
+  const StudioPlan({
+    required this.id,
+    required this.name,
+    this.badge = '',
+    required this.quotaTb,
+    required this.validityDays,
+    required this.validityLabel,
+    required this.amount,
+    required this.discountedAmount,
+    required this.originalAmount,
+    this.cashfreeUrl = '',
+    this.cashfreeOfferUrl = '',
+  });
+
+  int get quotaBytes => (quotaTb * 1099511627776.0).round();
+}
+
+/// Single Terms & Conditions clause loaded remotely from Firestore `global_pricing`
+class RemoteTermSection {
+  final String number;
+  final String title;
+  final String hindiSummary;
+  final String body;
+
+  const RemoteTermSection({
+    required this.number,
+    required this.title,
+    required this.hindiSummary,
+    required this.body,
+  });
+}
+
 /// Service managing the 10 TB Annual Video Slimming Quota and Usage Tracking
 ///
 /// Features:
@@ -32,16 +78,18 @@ class QuotaService extends ChangeNotifier {
   static const int defaultQuotaBytes = 10 * 1024 * 1024 * 1024 * 1024; // 10,995,116,277,760
   static const double defaultQuotaTb = 10.0;
 
-  /// 50.0 GB Free Trial Limit for unactivated users (strict 50.0 GB default cap)
-  static const int trialLimitBytes = 50 * 1024 * 1024 * 1024; // 53,687,091,200
-  static const double defaultTrialLimitGb = 50.0;
+  /// Default 5.0 GB Free Trial Limit fallback (overridden dynamically by Firestore global_pricing)
+  static const int trialLimitBytes = 5 * 1024 * 1024 * 1024; // 5,368,709,120
+  static const double defaultTrialLimitGb = 5.0;
 
-  /// 50.0 GB Hard Processing Ceiling fallback during active file slimming
-  static const int trialHardLimitBytes = 50 * 1024 * 1024 * 1024; // 53,687,091,200
-  static const double defaultTrialHardLimitGb = 50.0;
+  /// Default 5.0 GB Hard Processing Ceiling fallback (overridden dynamically by Firestore global_pricing)
+  static const int trialHardLimitBytes = 5 * 1024 * 1024 * 1024; // 5,368,709,120
+  static const double defaultTrialHardLimitGb = 5.0;
 
+  int _globalTrialLimitBytes = trialLimitBytes;
   int _trialLimitBytes = trialLimitBytes;
-  int _totalBytesSlimmed = 0;
+  int _pcTrialBytesUsed = 0;
+  int _accountBytesSlimmed = 0;
   int _totalBytesSaved = 0;
   int _totalFilesSlimmed = 0;
   int _quotaLimitBytes = defaultQuotaBytes;
@@ -53,6 +101,9 @@ class QuotaService extends ChangeNotifier {
   bool _isLicenseActivated = false;
   String? _licenseKey;
   DateTime? _licenseExpiresAt;
+  String? _activePlanId;
+  String? _activePlanName;
+  String? _currentUserEmail;
 
   List<String> _activeSeats = [];
   List<String> get activeSeats => _activeSeats;
@@ -62,9 +113,63 @@ class QuotaService extends ChangeNotifier {
   bool get isSeatLimitReached => _isSeatLimitReached;
   String? _accountInvoiceId;
   String? get accountInvoiceId => _accountInvoiceId;
+  String? _remoteTermsVersion;
+  String? get termsVersion => _remoteTermsVersion;
+  String? _remoteTermsNotice;
+  String? get termsNotice => _remoteTermsNotice;
+  String? _remoteTermsUpdatedAt;
+  String? get termsUpdatedAt => _remoteTermsUpdatedAt;
+  String? _remoteTermsBadge;
+  String? get termsBadge => _remoteTermsBadge;
+  String? _remoteTermsIntro;
+  String? get termsIntro => _remoteTermsIntro;
+  String? _remoteTermsDeclaration;
+  String? get termsDeclaration => _remoteTermsDeclaration;
+  List<RemoteTermSection> _remoteTermsSections = const [];
+  List<RemoteTermSection> get termsSections => _remoteTermsSections;
+  List<StudioPlan> _plans = const [];
+  List<StudioPlan> get plans => _plans;
+  String _cashfreePaymentUrl = 'https://payments.cashfree.com/forms/slim4k';
+  String get cashfreePaymentUrl => _cashfreePaymentUrl;
+  String _cashfreeOfferUrl = 'https://payments.cashfree.com/forms/slim4k-offer';
+  String get cashfreeOfferUrl => _cashfreeOfferUrl;
+  String _payeeName = 'NeerTech Technologies';
+  String get payeeName => _payeeName;
+  String _upiId = '';
+  String get upiId => _upiId;
+  int _couponDiscount = 4000;
+  int get couponDiscount => _couponDiscount;
+  double _plan12TbQuotaTb = 12.0;
+  double _plan22TbQuotaTb = 22.0;
+  String _supportPhone = '+91 74588 29500';
+  String get supportPhone => _supportPhone;
+  String _supportEmail = 'techsupport@neertechtechnologies.in';
+  String get supportEmail => _supportEmail;
+
+  String _formatTrimmedNum(double val) =>
+      val == val.roundToDouble() ? val.toStringAsFixed(0) : val.toStringAsFixed(1);
+
+  /// Replaces dynamic placeholders inside remotely fetched T&C strings
+  String expandTermsTokens(String raw) {
+    final trialGbStr = trialLimitGb == trialLimitGb.roundToDouble()
+        ? trialLimitGb.toStringAsFixed(1)
+        : trialLimitGb.toStringAsFixed(2);
+    return raw
+        .replaceAll('{{trial_limit_gb}}', trialGbStr)
+        .replaceAll('{{license_12tb_quota_tb}}', _formatTrimmedNum(_plan12TbQuotaTb))
+        .replaceAll('{{license_22tb_quota_tb}}', _formatTrimmedNum(_plan22TbQuotaTb))
+        .replaceAll('{{support_phone}}', _supportPhone)
+        .replaceAll('{{support_email}}', _supportEmail);
+  }
 
   // Getters
-  int get totalBytesSlimmed => _totalBytesSlimmed;
+  /// Effective slimmed usage:
+  /// - Trial Mode observes BOTH PC hardware trial usage and Google account trial usage (whichever is higher).
+  /// - Active Paid Plan observes strictly the Google account's usage.
+  int get totalBytesSlimmed =>
+      isTrialMode ? max(_pcTrialBytesUsed, _accountBytesSlimmed) : _accountBytesSlimmed;
+  int get pcTrialBytesUsed => _pcTrialBytesUsed;
+  int get accountBytesSlimmed => _accountBytesSlimmed;
   int get totalBytesSaved => _totalBytesSaved;
   int get totalFilesSlimmed => _totalFilesSlimmed;
   int get quotaLimitBytes => _quotaLimitBytes;
@@ -74,41 +179,43 @@ class QuotaService extends ChangeNotifier {
   bool get isInitialized => _isInitialized;
   bool get isSyncing => _isSyncing;
 
-  bool get isLicenseActivated => _isLicenseActivated;
-  bool get isTrialMode => !_isLicenseActivated;
-  bool get isTrialExceeded => isTrialMode && (_totalBytesSlimmed >= _trialLimitBytes);
+  bool get isLicenseActivated => _isLicenseActivated && !isLicenseExpired;
+  bool get isTrialMode => !isLicenseActivated;
+  bool get isTrialExceeded => isTrialMode && (totalBytesSlimmed >= _trialLimitBytes);
 
   /// Checks if trial processing has surpassed the live processing ceiling
   bool isHardLimitExceeded({int additionalBytes = 0}) {
     if (!isTrialMode) return false;
-    return (_totalBytesSlimmed + additionalBytes) >= _trialLimitBytes;
+    return (totalBytesSlimmed + additionalBytes) >= _trialLimitBytes;
   }
   bool get isLicenseExpired => _isLicenseActivated && _licenseExpiresAt != null && DateTime.now().isAfter(_licenseExpiresAt!);
   String? get licenseKey => _licenseKey;
   DateTime? get licenseExpiresAt => _licenseExpiresAt;
+  String? get activePlanId => _activePlanId;
+  String? get activePlanName => _activePlanName;
 
   double get trialLimitGb => _trialLimitBytes / (1024.0 * 1024.0 * 1024.0);
-  double get trialUsedGb => _totalBytesSlimmed / (1024.0 * 1024.0 * 1024.0);
+  double get trialUsedGb => totalBytesSlimmed / (1024.0 * 1024.0 * 1024.0);
   double get trialRemainingGb => max(0.0, trialLimitGb - trialUsedGb);
 
   // Calculated Metric Getters
-  double get totalTbSlimmed => _totalBytesSlimmed / 1099511627776.0;
+  double get totalTbSlimmed => totalBytesSlimmed / 1099511627776.0;
   double get totalTbSaved => _totalBytesSaved / 1099511627776.0;
   double get quotaLimitTb => _quotaLimitBytes / 1099511627776.0;
   double get remainingTb => max(0.0, quotaLimitTb - totalTbSlimmed);
-  int get remainingBytes => max(0, _quotaLimitBytes - _totalBytesSlimmed);
+  int get remainingBytes => max(0, _quotaLimitBytes - totalBytesSlimmed);
 
   /// Percentage of quota consumed (0.0 to 100.0)
   double get usedPercentage {
     if (isTrialMode) {
-      return (_totalBytesSlimmed / _trialLimitBytes * 100.0).clamp(0.0, 100.0);
+      return (totalBytesSlimmed / _trialLimitBytes * 100.0).clamp(0.0, 100.0);
     }
     if (_quotaLimitBytes <= 0) return 0.0;
-    return (_totalBytesSlimmed / _quotaLimitBytes * 100.0).clamp(0.0, 100.0);
+    return (totalBytesSlimmed / _quotaLimitBytes * 100.0).clamp(0.0, 100.0);
   }
 
-  /// Whether the quota has been reached (50 GB trial limit or 10/20 TB annual limit or expired)
-  bool get isQuotaExceeded => isTrialExceeded || isLicenseExpired || (_isLicenseActivated && _totalBytesSlimmed >= _quotaLimitBytes);
+  /// Whether the quota has been reached (trial limit, annual limit, or expired)
+  bool get isQuotaExceeded => isTrialExceeded || isLicenseExpired || (isLicenseActivated && totalBytesSlimmed >= _quotaLimitBytes);
 
   /// Formatted strings for display
   String get formattedUsage => isTrialMode
@@ -135,10 +242,44 @@ class QuotaService extends ChangeNotifier {
     return File(p.join(dir.path, 'slim4k_quota_tracker.json'));
   }
 
+  Future<File> _getSeenTermsFile() async {
+    final cacheFile = await _getLocalCacheFile();
+    return File(p.join(cacheFile.parent.path, 'slim4k_seen_terms.txt'));
+  }
+
+  /// Returns true when Firestore global_pricing advertises a newer terms_version than seen locally
+  Future<bool> hasUnseenTermsUpdate() async {
+    final version = _remoteTermsVersion?.trim() ?? '';
+    if (version.isEmpty) return false;
+    try {
+      final f = await _getSeenTermsFile();
+      if (!await f.exists()) return true;
+      final seen = (await f.readAsString()).trim();
+      return seen != version;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Records the current Firestore terms_version as viewed by the user
+  Future<void> markTermsVersionSeen() async {
+    final version = _remoteTermsVersion?.trim() ?? '';
+    if (version.isEmpty) return;
+    try {
+      final f = await _getSeenTermsFile();
+      await f.parent.create(recursive: true);
+      await f.writeAsString(version);
+    } catch (_) {}
+  }
+
   /// Initializes quota metrics by checking Keychain, local file cache, and Firestore
   Future<void> initialize({required String clientId}) async {
+    final activeUserEmail = AuthService().currentUser?.email.trim().toLowerCase();
+    _currentUserEmail = activeUserEmail;
+
     // 1. Read from Keychain
     final kcBytes = await _keychain.getBytesSlimmed() ?? 0;
+    final kcPcTrial = await _keychain.getPcTrialBytesSlimmed();
     final kcSaved = await _keychain.getBytesSaved() ?? 0;
     final kcFiles = await _keychain.getFilesSlimmed() ?? 0;
     final kcFirst = await _keychain.getFirstSlimmedAt();
@@ -146,8 +287,11 @@ class QuotaService extends ChangeNotifier {
 
     // 2. Read from local cache file
     int localBytes = 0;
+    int? localPcTrial;
     int localSaved = 0;
     int localFiles = 0;
+    bool localWasActivated = false;
+    String? localUserEmail;
     DateTime? localFirst;
     DateTime? localLast;
 
@@ -157,8 +301,11 @@ class QuotaService extends ChangeNotifier {
         final content = await file.readAsString();
         final json = jsonDecode(content) as Map<String, dynamic>;
         localBytes = json['bytes_slimmed'] as int? ?? 0;
+        localPcTrial = json['pc_trial_bytes_used'] as int?;
         localSaved = json['bytes_saved'] as int? ?? 0;
         localFiles = json['files_count'] as int? ?? 0;
+        localWasActivated = json['is_license_activated'] == true;
+        localUserEmail = json['user_email']?.toString().trim().toLowerCase();
         if (json['first_slimmed_at'] != null) {
           localFirst = DateTime.tryParse(json['first_slimmed_at'].toString());
         }
@@ -170,29 +317,39 @@ class QuotaService extends ChangeNotifier {
       debugPrint('Error reading local quota cache: $e');
     }
 
-    // Best local/keychain values (initial fallback before auth sync)
-    _totalBytesSlimmed = max(kcBytes, localBytes);
-    _totalBytesSaved = max(kcSaved, localSaved);
-    _totalFilesSlimmed = max(kcFiles, localFiles);
-    _quotaLimitBytes = trialLimitBytes;
+    // Hardware PC trial counter (never reset on account switching)
+    final legacyPcFallback = (!localWasActivated && kcPcTrial == null && localPcTrial == null)
+        ? max(kcBytes, localBytes)
+        : 0;
+    _pcTrialBytesUsed = max(kcPcTrial ?? 0, max(localPcTrial ?? 0, legacyPcFallback));
+
+    final sameCachedUser = activeUserEmail == null ||
+        localUserEmail == null ||
+        localUserEmail == activeUserEmail;
+    _accountBytesSlimmed = sameCachedUser ? max(kcBytes, localBytes) : 0;
+    _totalBytesSaved = sameCachedUser ? max(kcSaved, localSaved) : 0;
+    _totalFilesSlimmed = sameCachedUser ? max(kcFiles, localFiles) : 0;
+    _quotaLimitBytes = _trialLimitBytes;
     _firstSlimmedAt = kcFirst ?? localFirst;
     _lastSlimmedAt = kcLast ?? localLast;
 
-    // 0. Fetch global trial policy and remote pricing from Firestore
+    // 0. Fetch global trial policy, dynamic plans, and remote T&C from Firestore
     await fetchGlobalPricingPolicy();
 
-    // 1. Sync with hardware client document in Firestore
+    // 1. Sync PC hardware 5 GB trial usage from Firestore (never reads paid plans from PC doc)
     if (clientId.isNotEmpty) {
       await syncWithFirestore(clientId: clientId);
     }
 
-    // 2. Load license state strictly from current Google user, not machine hardware
+    // 2. Load plan activation & usage strictly from signed-in Google user
     final user = AuthService().currentUser;
     if (user != null && user.isValid) {
-      await syncWithGoogleAccount(user: user, clientId: clientId);
+      await syncWithGoogleAccount(user: user, clientId: clientId, refreshGlobalPolicy: false);
     } else {
       _isLicenseActivated = false;
       _licenseKey = null;
+      _activePlanId = null;
+      _activePlanName = null;
       _quotaLimitBytes = _trialLimitBytes;
     }
 
@@ -208,7 +365,50 @@ class QuotaService extends ChangeNotifier {
     }
   }
 
-  /// Fetches global trial limit policy from Firestore global_pricing
+  /// Configures quota state in unit tests without touching Keychain or Firestore
+  @visibleForTesting
+  void configureForTest({
+    int? trialLimitBytes,
+    int? pcTrialBytesUsed,
+    int? accountBytesSlimmed,
+    int? quotaLimitBytes,
+    bool? isLicenseActivated,
+    DateTime? licenseExpiresAt,
+    List<StudioPlan>? plans,
+    String? activePlanId,
+    String? activePlanName,
+  }) {
+    if (trialLimitBytes != null) _trialLimitBytes = trialLimitBytes;
+    if (pcTrialBytesUsed != null) _pcTrialBytesUsed = pcTrialBytesUsed;
+    if (accountBytesSlimmed != null) _accountBytesSlimmed = accountBytesSlimmed;
+    if (quotaLimitBytes != null) _quotaLimitBytes = quotaLimitBytes;
+    if (isLicenseActivated != null) _isLicenseActivated = isLicenseActivated;
+    _licenseExpiresAt = licenseExpiresAt;
+    if (plans != null) _plans = plans;
+    _activePlanId = activePlanId;
+    _activePlanName = activePlanName;
+    notifyListeners();
+  }
+
+  int? _parseFirestoreInt(dynamic field) {
+    if (field is! Map) return null;
+    final iv = int.tryParse(field['integerValue']?.toString() ?? '');
+    if (iv != null) return iv;
+    final dv = (field['doubleValue'] as num?)?.round();
+    if (dv != null) return dv;
+    return int.tryParse(field['stringValue']?.toString() ?? '');
+  }
+
+  double? _parseFirestoreDouble(dynamic field) {
+    if (field is! Map) return null;
+    final dv = (field['doubleValue'] as num?)?.toDouble();
+    if (dv != null) return dv;
+    final iv = int.tryParse(field['integerValue']?.toString() ?? '')?.toDouble();
+    if (iv != null) return iv;
+    return double.tryParse(field['stringValue']?.toString() ?? '');
+  }
+
+  /// Fetches global trial limit policy and remote T&C metadata from Firestore global_pricing
   Future<void> fetchGlobalPricingPolicy() async {
     try {
       final client = HttpClient();
@@ -223,17 +423,114 @@ class QuotaService extends ChangeNotifier {
         final doc = jsonDecode(body) as Map<String, dynamic>;
         final fields = doc['fields'] as Map<String, dynamic>? ?? {};
 
-        final remoteTrial = fields['default_trial_limit_bytes'] ?? fields['trial_limit_bytes'];
-        if (remoteTrial != null) {
-          final parsed = int.tryParse(remoteTrial['integerValue']?.toString() ?? '');
-          if (parsed != null && parsed > 0) {
-            _trialLimitBytes = parsed;
+        final parsedBytes = _parseFirestoreInt(fields['default_trial_limit_bytes']) ??
+            _parseFirestoreInt(fields['trial_limit_bytes']);
+        final parsedGb = _parseFirestoreDouble(fields['trial_limit_gb']);
+
+        int? resolvedTrialBytes;
+        if (parsedBytes != null && parsedBytes > 0) {
+          resolvedTrialBytes = parsedBytes;
+        } else if (parsedGb != null && parsedGb > 0) {
+          resolvedTrialBytes = (parsedGb * 1024 * 1024 * 1024).round();
+        }
+
+        if (resolvedTrialBytes != null && resolvedTrialBytes > 0) {
+          _globalTrialLimitBytes = resolvedTrialBytes;
+          _trialLimitBytes = resolvedTrialBytes;
+          if (!_isLicenseActivated) {
+            _quotaLimitBytes = resolvedTrialBytes;
           }
-        } else if (fields['trial_limit_gb'] != null) {
-          final gb = (fields['trial_limit_gb']?['doubleValue'] as num?)?.toDouble() ??
-              (fields['trial_limit_gb']?['integerValue'] as num?)?.toDouble();
-          if (gb != null && gb > 0) {
-            _trialLimitBytes = (gb * 1024 * 1024 * 1024).round();
+        }
+
+        _remoteTermsVersion = fields['terms_version']?['stringValue']?.toString();
+        _remoteTermsNotice = fields['terms_notice']?['stringValue']?.toString();
+        _remoteTermsUpdatedAt = fields['terms_updated_at']?['stringValue']?.toString();
+        _remoteTermsBadge = fields['terms_badge']?['stringValue']?.toString();
+        _remoteTermsIntro = fields['terms_intro']?['stringValue']?.toString();
+        _remoteTermsDeclaration = fields['terms_declaration']?['stringValue']?.toString();
+
+        final q12 = _parseFirestoreDouble(fields['license_12tb_quota_tb']);
+        if (q12 != null && q12 > 0) _plan12TbQuotaTb = q12;
+        final q22 = _parseFirestoreDouble(fields['license_20tb_quota_tb']);
+        if (q22 != null && q22 > 0) _plan22TbQuotaTb = q22;
+        final sp = fields['support_phone']?['stringValue']?.toString();
+        if (sp != null && sp.trim().isNotEmpty) _supportPhone = sp.trim();
+        final se = fields['support_email']?['stringValue']?.toString();
+        if (se != null && se.trim().isNotEmpty) _supportEmail = se.trim();
+        final cfUrl = fields['cashfree_payment_url']?['stringValue']?.toString();
+        if (cfUrl != null && cfUrl.trim().isNotEmpty) _cashfreePaymentUrl = cfUrl.trim();
+        final cfOffer = fields['cashfree_offer_url']?['stringValue']?.toString();
+        if (cfOffer != null && cfOffer.trim().isNotEmpty) _cashfreeOfferUrl = cfOffer.trim();
+        final payee = fields['payee_name']?['stringValue']?.toString();
+        if (payee != null && payee.trim().isNotEmpty) _payeeName = payee.trim();
+        final upi = fields['upi_id']?['stringValue']?.toString();
+        if (upi != null && upi.trim().isNotEmpty) _upiId = upi.trim();
+        final disc = _parseFirestoreInt(fields['coupon_discount']);
+        if (disc != null && disc >= 0) _couponDiscount = disc;
+
+        // Parse dynamic commercial plans from `global_pricing.plans[]`
+        final rawPlans = fields['plans']?['arrayValue']?['values'];
+        final parsedPlans = <StudioPlan>[];
+        if (rawPlans is List) {
+          for (var i = 0; i < rawPlans.length; i++) {
+            final entry = rawPlans[i];
+            final pf = entry is Map ? (entry['mapValue']?['fields'] as Map<String, dynamic>?) : null;
+            if (pf == null) continue;
+            final quotaTb = _parseFirestoreDouble(pf['quota_tb']) ?? 0;
+            final validityDays = _parseFirestoreInt(pf['validity_days']) ?? 0;
+            final amount = _parseFirestoreInt(pf['amount']) ?? 0;
+            final discounted = _parseFirestoreInt(pf['discounted_amount']) ?? amount;
+            final orig = _parseFirestoreInt(pf['original_amount']) ?? amount;
+            if (quotaTb <= 0 || validityDays <= 0 || amount <= 0) continue;
+            parsedPlans.add(
+              StudioPlan(
+                id: pf['id']?['stringValue']?.toString().trim().isNotEmpty == true
+                    ? pf['id']!['stringValue']!.toString().trim()
+                    : 'plan_${i + 1}',
+                name: pf['name']?['stringValue']?.toString().trim().isNotEmpty == true
+                    ? pf['name']!['stringValue']!.toString().trim()
+                    : '${_formatTrimmedNum(quotaTb)} TB Studio',
+                badge: pf['badge']?['stringValue']?.toString().trim() ?? '',
+                quotaTb: quotaTb,
+                validityDays: validityDays,
+                validityLabel: pf['validity_label']?['stringValue']?.toString().trim().isNotEmpty == true
+                    ? pf['validity_label']!['stringValue']!.toString().trim()
+                    : '$validityDays Days',
+                amount: amount,
+                discountedAmount: discounted > 0 ? discounted : amount,
+                originalAmount: orig > 0 ? orig : amount,
+                cashfreeUrl: pf['cashfree_url']?['stringValue']?.toString().trim() ?? _cashfreePaymentUrl,
+                cashfreeOfferUrl: pf['cashfree_offer_url']?['stringValue']?.toString().trim() ?? _cashfreeOfferUrl,
+              ),
+            );
+          }
+        }
+        if (parsedPlans.isNotEmpty) {
+          _plans = parsedPlans;
+        }
+
+        final rawSections = fields['terms_sections']?['arrayValue']?['values'];
+        if (rawSections is List && rawSections.isNotEmpty) {
+          final parsedSections = <RemoteTermSection>[];
+          for (var i = 0; i < rawSections.length; i++) {
+            final item = rawSections[i];
+            final mapFields = item is Map ? (item['mapValue']?['fields'] as Map<String, dynamic>?) : null;
+            if (mapFields == null) continue;
+            final title = mapFields['title']?['stringValue']?.toString().trim() ?? '';
+            final bodyText = mapFields['body']?['stringValue']?.toString().trim() ?? '';
+            if (title.isEmpty && bodyText.isEmpty) continue;
+            final numStr = mapFields['number']?['stringValue']?.toString().trim() ?? '';
+            parsedSections.add(
+              RemoteTermSection(
+                number: numStr.isNotEmpty ? numStr : '${i + 1}',
+                title: title,
+                hindiSummary: mapFields['hindi_summary']?['stringValue']?.toString().trim() ?? '',
+                body: bodyText,
+              ),
+            );
+          }
+          if (parsedSections.isNotEmpty) {
+            _remoteTermsSections = parsedSections;
           }
         }
         notifyListeners();
@@ -244,15 +541,20 @@ class QuotaService extends ChangeNotifier {
     }
   }
 
-  /// Activates a verified license key and unlocks 10 TB annual quota
+  /// Activates a Google-account-bound commercial plan using exact expiry from Firestore
   Future<void> activateLicense({
     required String licenseKey,
     int validityDays = 365,
     int? quotaBytes,
+    DateTime? expiresAt,
+    String? planId,
+    String? planName,
   }) async {
     _isLicenseActivated = true;
     _licenseKey = licenseKey;
-    _licenseExpiresAt = DateTime.now().add(Duration(days: validityDays));
+    _licenseExpiresAt = expiresAt ?? DateTime.now().add(Duration(days: validityDays));
+    if (planId != null && planId.isNotEmpty) _activePlanId = planId;
+    if (planName != null && planName.isNotEmpty) _activePlanName = planName;
     if (quotaBytes != null && quotaBytes > 0) {
       _quotaLimitBytes = quotaBytes;
     }
@@ -266,58 +568,9 @@ class QuotaService extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Directly redeems a standalone License Key (e.g. LIC-...) from receipt or invoice
-  Future<bool> redeemLicenseKey({
-    required String licenseKey,
-    required String clientId,
-  }) async {
-    final cleanKey = licenseKey.trim().toUpperCase();
-    if (cleanKey.isEmpty) return false;
-    try {
-      final client = HttpClient();
-      client.connectionTimeout = const Duration(seconds: 8);
-
-      final uri = Uri.parse(
-        'https://firestore.googleapis.com/v1/projects/$projectId/databases/(default)/documents/apps/$appId/clients/lic_$cleanKey?key=$apiKey',
-      );
-      final req = await client.getUrl(uri);
-      final resp = await req.close();
-
-      if (resp.statusCode == 200) {
-        final body = await utf8.decoder.bind(resp).join();
-        final doc = jsonDecode(body) as Map<String, dynamic>;
-        final fields = doc['fields'] as Map<String, dynamic>? ?? {};
-
-        final isActive = fields['is_active']?['booleanValue'] != false;
-        if (!isActive) {
-          client.close();
-          return false;
-        }
-
-        final quotaBytes = int.tryParse(fields['quota_limit_bytes']?['integerValue']?.toString() ?? '') ?? defaultQuotaBytes;
-        final validityDays = int.tryParse(fields['validity_days']?['integerValue']?.toString() ?? '') ?? 365;
-
-        await activateLicense(
-          licenseKey: cleanKey,
-          validityDays: validityDays,
-          quotaBytes: quotaBytes,
-        );
-
-        if (clientId.isNotEmpty) {
-          await _patchQuotaToFirestore(client, clientId);
-        }
-
-        client.close();
-        return true;
-      }
-      client.close();
-    } catch (e) {
-      debugPrint('License redemption error: $e');
-    }
-    return false;
-  }
-
-  /// Records a successfully slimmed video
+  /// Records a successfully slimmed video:
+  /// - In Trial Mode: increments BOTH the PC's 5 GB hardware trial counter and the Google account's counter.
+  /// - In Paid Mode: increments ONLY the Google account's usage counter (PC trial stays separate).
   Future<void> recordSlimmedVideo({
     required int inputBytes,
     required int outputBytes,
@@ -326,7 +579,11 @@ class QuotaService extends ChangeNotifier {
     if (inputBytes <= 0) return;
 
     final now = DateTime.now();
-    _totalBytesSlimmed += inputBytes;
+    _accountBytesSlimmed += inputBytes;
+    if (isTrialMode) {
+      _pcTrialBytesUsed += inputBytes;
+      await _keychain.setPcTrialBytesSlimmed(_pcTrialBytesUsed);
+    }
     final saved = inputBytes - outputBytes;
     if (saved > 0) {
       _totalBytesSaved += saved;
@@ -338,7 +595,7 @@ class QuotaService extends ChangeNotifier {
     notifyListeners();
 
     // 1. Immediately save to Keychain
-    await _keychain.setBytesSlimmed(_totalBytesSlimmed);
+    await _keychain.setBytesSlimmed(_accountBytesSlimmed);
     await _keychain.setBytesSaved(_totalBytesSaved);
     await _keychain.setFilesSlimmed(_totalFilesSlimmed);
     await _keychain.setLastSlimmedAt(now);
@@ -358,13 +615,17 @@ class QuotaService extends ChangeNotifier {
       final file = await _getLocalCacheFile();
       await file.parent.create(recursive: true);
       final data = {
-        'bytes_slimmed': _totalBytesSlimmed,
+        'user_email': _currentUserEmail,
+        'bytes_slimmed': _accountBytesSlimmed,
+        'pc_trial_bytes_used': _pcTrialBytesUsed,
         'bytes_saved': _totalBytesSaved,
         'files_count': _totalFilesSlimmed,
         'quota_limit_bytes': _quotaLimitBytes,
         'is_license_activated': _isLicenseActivated,
         'license_key': _licenseKey,
         'license_expires_at': _licenseExpiresAt?.toIso8601String(),
+        'plan_id': _activePlanId,
+        'plan_name': _activePlanName,
         'first_slimmed_at': _firstSlimmedAt?.toIso8601String(),
         'last_slimmed_at': _lastSlimmedAt?.toIso8601String(),
         'updated_at': DateTime.now().toIso8601String(),
@@ -391,7 +652,8 @@ class QuotaService extends ChangeNotifier {
     });
   }
 
-  /// Bidirectional sync with Firestore
+  /// Syncs PC-level 5 GB free trial bytes strictly from hardware client doc (`clientId`).
+  /// Paid plans and licenses are managed solely on the Google account doc (`user_{email}`).
   Future<void> syncWithFirestore({required String clientId}) async {
     if (clientId.isEmpty) return;
     _isSyncing = true;
@@ -412,87 +674,37 @@ class QuotaService extends ChangeNotifier {
         final doc = jsonDecode(body) as Map<String, dynamic>;
         final fields = doc['fields'] as Map<String, dynamic>? ?? {};
 
-        // Parse Firestore values
-        int remoteBytes = 0;
-        final rb = fields['bytes_slimmed'];
-        if (rb != null) {
-          remoteBytes = int.tryParse(rb['integerValue']?.toString() ?? '') ??
-              (rb['doubleValue'] as num?)?.toInt() ?? 0;
-        }
+        final remoteTrialExplicit = _parseFirestoreInt(fields['trial_bytes_used']);
+        final legacyPaidOnDevice = fields['is_license_activated']?['booleanValue'] == true;
+        final remoteLegacyBytes = !legacyPaidOnDevice ? (_parseFirestoreInt(fields['bytes_slimmed']) ?? 0) : 0;
+        final remotePcTrial = remoteTrialExplicit ?? remoteLegacyBytes;
 
-        int remoteSaved = 0;
-        final rs = fields['bytes_saved'];
-        if (rs != null) {
-          remoteSaved = int.tryParse(rs['integerValue']?.toString() ?? '') ??
-              (rs['doubleValue'] as num?)?.toInt() ?? 0;
-        }
-
-        int remoteFiles = 0;
-        final rf = fields['files_count'];
-        if (rf != null) {
-          remoteFiles = int.tryParse(rf['integerValue']?.toString() ?? '') ?? 0;
-        }
-
-        int remoteQuota = defaultQuotaBytes;
-        final rq = fields['quota_limit_bytes'];
-        if (rq != null) {
-          remoteQuota = int.tryParse(rq['integerValue']?.toString() ?? '') ?? defaultQuotaBytes;
+        // Reconcile trial limit: strictly follow global_pricing unless admin explicitly flagged custom_trial_override
+        if (fields['custom_trial_override']?['booleanValue'] == true) {
+          final customTrialBytes = _parseFirestoreInt(fields['trial_limit_bytes']) ??
+              _parseFirestoreInt(fields['default_trial_limit_bytes']);
+          if (customTrialBytes != null && customTrialBytes > 0) {
+            _trialLimitBytes = customTrialBytes;
+          }
+        } else {
+          _trialLimitBytes = _globalTrialLimitBytes;
         }
 
         final forceCloud = fields['force_cloud_quota']?['booleanValue'] == true;
+        final reconciledPcTrial = forceCloud ? remotePcTrial : max(_pcTrialBytesUsed, remotePcTrial);
+        final changedLocally = reconciledPcTrial != _pcTrialBytesUsed;
+        final changedRemotely = !forceCloud && (reconciledPcTrial > (remoteTrialExplicit ?? 0));
 
-        // Reconcile with maximum (prevents tampering, unless admin explicitly sets force_cloud_quota)
-        final reconciledBytes = forceCloud ? remoteBytes : max(_totalBytesSlimmed, remoteBytes);
-        final reconciledSaved = forceCloud ? remoteSaved : max(_totalBytesSaved, remoteSaved);
-        final reconciledFiles = forceCloud ? remoteFiles : max(_totalFilesSlimmed, remoteFiles);
-        final reconciledQuota = max(_quotaLimitBytes, remoteQuota);
+        _pcTrialBytesUsed = reconciledPcTrial;
+        if (isTrialMode) {
+          _quotaLimitBytes = _trialLimitBytes;
+        }
 
-        final changedLocally = reconciledBytes != _totalBytesSlimmed ||
-            reconciledSaved != _totalBytesSaved ||
-            reconciledFiles != _totalFilesSlimmed;
-
-        final changedRemotely = !forceCloud && (reconciledBytes > remoteBytes ||
-            reconciledSaved > remoteSaved ||
-            reconciledFiles > remoteFiles);
-
-        _totalBytesSlimmed = reconciledBytes;
-        _totalBytesSaved = reconciledSaved;
-        _totalFilesSlimmed = reconciledFiles;
-        _quotaLimitBytes = reconciledQuota;
-
-        // Persist reconciled values to Keychain and local file
-        await _keychain.setBytesSlimmed(_totalBytesSlimmed);
-        await _keychain.setBytesSaved(_totalBytesSaved);
-        await _keychain.setFilesSlimmed(_totalFilesSlimmed);
-        await _keychain.setQuotaLimitBytes(_quotaLimitBytes);
+        await _keychain.setPcTrialBytesSlimmed(_pcTrialBytesUsed);
         await _saveLocalCache();
 
-        // Reconcile trial limit if overridden from Firestore
-        final remoteTrial = fields['trial_limit_bytes'] ?? fields['default_trial_limit_bytes'];
-        if (remoteTrial != null) {
-          final parsedTrial = int.tryParse(remoteTrial['integerValue']?.toString() ?? '');
-          if (parsedTrial != null && parsedTrial > 0) {
-            _trialLimitBytes = parsedTrial;
-          }
-        }
-
-        // Reconcile license activation status from Firestore
-        final remoteLicenseActivated = fields['is_license_activated']?['booleanValue'] == true;
-        final remotePaymentStatus = fields['payment_status']?['stringValue']?.toUpperCase();
-        if (remoteLicenseActivated || remotePaymentStatus == 'PAID' || remotePaymentStatus == 'SUCCESS') {
-          if (!_isLicenseActivated) {
-            final validityDays = int.tryParse(fields['validity_days']?['integerValue']?.toString() ?? '') ?? 365;
-            final internalLicenseId = fields['internal_license_id']?['stringValue'] ?? 'AUTO-$clientId';
-            await activateLicense(
-              licenseKey: internalLicenseId,
-              validityDays: validityDays,
-              quotaBytes: reconciledQuota,
-            );
-          }
-        }
-
-        // Push update to Firestore if local had higher counts
-        if (changedRemotely || remoteBytes == 0) {
+        // Push PC trial counter back to Firestore if local was higher
+        if (changedRemotely && _pcTrialBytesUsed > 0) {
           await _patchQuotaToFirestore(client, clientId);
         }
 
@@ -514,22 +726,16 @@ class QuotaService extends ChangeNotifier {
     final nowIso = DateTime.now().toUtc().toIso8601String();
     final payload = {
       'fields': {
-        'bytes_slimmed': {'integerValue': _totalBytesSlimmed.toString()},
-        'tb_slimmed': {'doubleValue': double.parse(totalTbSlimmed.toStringAsFixed(4))},
-        'bytes_saved': {'integerValue': _totalBytesSaved.toString()},
-        'files_count': {'integerValue': _totalFilesSlimmed.toString()},
-        'quota_limit_bytes': {'integerValue': _quotaLimitBytes.toString()},
-        'quota_limit_tb': {'doubleValue': double.parse(quotaLimitTb.toStringAsFixed(1))},
+        'trial_bytes_used': {'integerValue': _pcTrialBytesUsed.toString()},
+        'bytes_slimmed': {'integerValue': _pcTrialBytesUsed.toString()},
+        'quota_limit_bytes': {'integerValue': _trialLimitBytes.toString()},
         'last_slimmed_at': {'stringValue': _lastSlimmedAt?.toIso8601String() ?? nowIso},
       }
     };
 
-    final fieldsQuery = 'updateMask.fieldPaths=bytes_slimmed'
-        '&updateMask.fieldPaths=tb_slimmed'
-        '&updateMask.fieldPaths=bytes_saved'
-        '&updateMask.fieldPaths=files_count'
+    const fieldsQuery = 'updateMask.fieldPaths=trial_bytes_used'
+        '&updateMask.fieldPaths=bytes_slimmed'
         '&updateMask.fieldPaths=quota_limit_bytes'
-        '&updateMask.fieldPaths=quota_limit_tb'
         '&updateMask.fieldPaths=last_slimmed_at';
 
     // 1. Update /apps/slim4k/clients/{clientId}
@@ -553,15 +759,18 @@ class QuotaService extends ChangeNotifier {
     await resp2.drain();
   }
 
-  /// Resets in-memory and local quota metrics when switching Google accounts
+  /// Resets Google-account state on sign-out while preserving this PC's 5 GB hardware trial usage
   Future<void> resetForUserSwitch() async {
     _isLicenseActivated = false;
     _licenseKey = null;
     _licenseExpiresAt = null;
-    _totalBytesSlimmed = 0;
+    _activePlanId = null;
+    _activePlanName = null;
+    _currentUserEmail = null;
+    _accountBytesSlimmed = 0;
     _totalBytesSaved = 0;
     _totalFilesSlimmed = 0;
-    _quotaLimitBytes = trialLimitBytes;
+    _quotaLimitBytes = _globalTrialLimitBytes;
     _activeSeats = [];
     _isSeatLimitReached = false;
     _accountInvoiceId = null;
@@ -569,13 +778,39 @@ class QuotaService extends ChangeNotifier {
     await _keychain.setBytesSlimmed(0);
     await _keychain.setBytesSaved(0);
     await _keychain.setFilesSlimmed(0);
-    await _keychain.setQuotaLimitBytes(trialLimitBytes);
+    await _keychain.setQuotaLimitBytes(_globalTrialLimitBytes);
     await _saveLocalCache();
     notifyListeners();
   }
 
-  /// Synchronizes cumulative quota and active license with the user's Google Account in Firestore
-  Future<void> syncWithGoogleAccount({required UserProfile user, required String clientId}) async {
+  /// Refreshes global policy, hardware client quota, and signed-in Google user quota live from Firestore
+  Future<void> refreshLiveStatus({required String clientId, UserProfile? user}) async {
+    await fetchGlobalPricingPolicy();
+    if (clientId.isNotEmpty) {
+      await syncWithFirestore(clientId: clientId);
+    }
+    if (user != null && user.isValid) {
+      await syncWithGoogleAccount(user: user, clientId: clientId, refreshGlobalPolicy: false);
+    }
+  }
+
+  /// Synchronizes cumulative quota, plan validity, and active seats strictly from the user's Google Account
+  Future<void> syncWithGoogleAccount({
+    required UserProfile user,
+    required String clientId,
+    bool refreshGlobalPolicy = true,
+  }) async {
+    if (refreshGlobalPolicy) {
+      await fetchGlobalPricingPolicy();
+    }
+    final normalizedEmail = user.email.trim().toLowerCase();
+    final isSwitchingEmail = _currentUserEmail != null && _currentUserEmail != normalizedEmail;
+    if (isSwitchingEmail) {
+      _accountBytesSlimmed = 0;
+      _totalBytesSaved = 0;
+      _totalFilesSlimmed = 0;
+    }
+    _currentUserEmail = normalizedEmail;
     final emailDocId = AuthService.emailToDocId(user.email);
     try {
       final client = HttpClient();
@@ -593,34 +828,58 @@ class QuotaService extends ChangeNotifier {
         final doc = jsonDecode(body) as Map<String, dynamic>;
         final fields = doc['fields'] as Map<String, dynamic>? ?? {};
 
-        final remoteBytes = int.tryParse(fields['bytes_slimmed']?['integerValue']?.toString() ?? '') ?? 0;
-        final remoteSaved = int.tryParse(fields['bytes_saved']?['integerValue']?.toString() ?? '') ?? 0;
-        final remoteFiles = int.tryParse(fields['files_count']?['integerValue']?.toString() ?? '') ?? 0;
+        final remoteBytes = _parseFirestoreInt(fields['bytes_slimmed']) ?? 0;
+        final remoteSaved = _parseFirestoreInt(fields['bytes_saved']) ?? 0;
+        final remoteFiles = _parseFirestoreInt(fields['files_count']) ?? 0;
         final isLicenseActive = fields['is_license_activated']?['booleanValue'] == true;
         final paymentStatus = fields['payment_status']?['stringValue']?.toUpperCase();
-        final hasPaid = isLicenseActive || paymentStatus == 'PAID' || paymentStatus == 'SUCCESS';
+        final hasPaidFlag = isLicenseActive || paymentStatus == 'PAID' || paymentStatus == 'SUCCESS';
 
-        final remoteQuota = int.tryParse(fields['quota_limit_bytes']?['integerValue']?.toString() ?? '') ??
-            (hasPaid ? defaultQuotaBytes : trialLimitBytes);
+        final validityDays = _parseFirestoreInt(fields['validity_days']) ?? 365;
+        final expiresAtStr = fields['expires_at']?['stringValue']?.toString() ??
+            fields['license_expires_at']?['stringValue']?.toString();
+        final activatedAtStr = fields['activated_at']?['stringValue']?.toString();
+        DateTime? resolvedExpiresAt = expiresAtStr != null ? DateTime.tryParse(expiresAtStr) : null;
+        if (resolvedExpiresAt == null && activatedAtStr != null) {
+          final actAt = DateTime.tryParse(activatedAtStr);
+          if (actAt != null) {
+            resolvedExpiresAt = actAt.add(Duration(days: validityDays));
+          }
+        }
+        final isNotExpired = resolvedExpiresAt == null || DateTime.now().isBefore(resolvedExpiresAt);
+        final hasValidPlan = hasPaidFlag && isNotExpired;
+
+        // Reconcile trial limit: follow global_pricing unless admin explicitly flagged custom_trial_override
+        if (fields['custom_trial_override']?['booleanValue'] == true) {
+          final customTrialBytes = _parseFirestoreInt(fields['trial_limit_bytes']) ??
+              _parseFirestoreInt(fields['default_trial_limit_bytes']);
+          if (customTrialBytes != null && customTrialBytes > 0) {
+            _trialLimitBytes = customTrialBytes;
+          }
+        } else {
+          _trialLimitBytes = _globalTrialLimitBytes;
+        }
+
+        final remoteQuota = hasValidPlan
+            ? (_parseFirestoreInt(fields['quota_limit_bytes']) ?? defaultQuotaBytes)
+            : _trialLimitBytes;
 
         final forceCloud = fields['force_cloud_quota']?['booleanValue'] == true;
 
-        // Reconcile with maximum (prevents local progress from being wiped by an empty or lower remote doc, unless admin explicitly sets force_cloud_quota)
-        final reconciledBytes = forceCloud ? remoteBytes : max(_totalBytesSlimmed, remoteBytes);
+        final reconciledBytes = forceCloud ? remoteBytes : max(_accountBytesSlimmed, remoteBytes);
         final reconciledSaved = forceCloud ? remoteSaved : max(_totalBytesSaved, remoteSaved);
         final reconciledFiles = forceCloud ? remoteFiles : max(_totalFilesSlimmed, remoteFiles);
-        final reconciledQuota = max(_quotaLimitBytes, remoteQuota);
 
         final changedRemotely = !forceCloud && (reconciledBytes > remoteBytes ||
             reconciledSaved > remoteSaved ||
             reconciledFiles > remoteFiles);
 
-        _totalBytesSlimmed = reconciledBytes;
+        _accountBytesSlimmed = reconciledBytes;
         _totalBytesSaved = reconciledSaved;
         _totalFilesSlimmed = reconciledFiles;
-        _quotaLimitBytes = reconciledQuota;
+        _quotaLimitBytes = remoteQuota;
 
-        await _keychain.setBytesSlimmed(_totalBytesSlimmed);
+        await _keychain.setBytesSlimmed(_accountBytesSlimmed);
         await _keychain.setBytesSaved(_totalBytesSaved);
         await _keychain.setFilesSlimmed(_totalFilesSlimmed);
         await _keychain.setQuotaLimitBytes(_quotaLimitBytes);
@@ -634,53 +893,57 @@ class QuotaService extends ChangeNotifier {
         _maxSeats = 1;
         _accountInvoiceId = fields['invoice_id']?['stringValue'];
 
-        // Reconcile trial limit if overridden for this user from Firestore
-        final remoteTrial = fields['trial_limit_bytes'] ?? fields['default_trial_limit_bytes'];
-        if (remoteTrial != null) {
-          final parsedTrial = int.tryParse(remoteTrial['integerValue']?.toString() ?? '');
-          if (parsedTrial != null && parsedTrial > 0) {
-            _trialLimitBytes = parsedTrial;
-          }
-        }
-
         final isDeviceRegistered = clientId.isNotEmpty && _activeSeats.contains(clientId);
         _isSeatLimitReached = !isDeviceRegistered && _activeSeats.isNotEmpty;
 
-        // Check if account has an active commercial license
-        if (hasPaid) {
-          // Only auto-unlock this computer if it is the 1 active device
+        // Manage commercial license strictly from Google account
+        if (hasValidPlan) {
+          _activePlanId = fields['plan_id']?['stringValue']?.toString();
+          _activePlanName = fields['plan_name']?['stringValue']?.toString();
           if (!_isSeatLimitReached) {
-            final validityDays = int.tryParse(fields['validity_days']?['integerValue']?.toString() ?? '') ?? 365;
             final internalLicenseId = fields['internal_license_id']?['stringValue'] ?? 'GOOGLE-$emailDocId';
             await activateLicense(
               licenseKey: internalLicenseId,
               validityDays: validityDays,
               quotaBytes: _quotaLimitBytes,
+              expiresAt: resolvedExpiresAt,
+              planId: _activePlanId,
+              planName: _activePlanName,
             );
           } else {
             _isLicenseActivated = false;
+            _licenseExpiresAt = resolvedExpiresAt;
             await _keychain.setLicenseActivated(false);
           }
         } else {
-          // Unactivated Google user: enforce trial limit
+          // Trial or expired Google account
           _isLicenseActivated = false;
           _licenseKey = null;
+          _licenseExpiresAt = resolvedExpiresAt;
+          _activePlanId = null;
+          _activePlanName = null;
+          _quotaLimitBytes = _trialLimitBytes;
           await _keychain.setLicenseActivated(false);
           await _saveLocalCache();
         }
 
-        // Push reconciled counts back to user doc if local was higher
-        if (changedRemotely || remoteBytes == 0) {
+        if (changedRemotely || (remoteBytes == 0 && _accountBytesSlimmed > 0)) {
           await _patchUserQuotaToFirestore(client, emailDocId);
         }
         notifyListeners();
       } else if (resp.statusCode == 404) {
-        // Brand new Google user: register with trial quota
+        // Brand new Google user: starts with 0 account bytes (PC 5 GB trial cap still applies)
         _isLicenseActivated = false;
         _licenseKey = null;
-        _quotaLimitBytes = trialLimitBytes;
+        _licenseExpiresAt = null;
+        _activePlanId = null;
+        _activePlanName = null;
+        _accountBytesSlimmed = 0;
+        _trialLimitBytes = _globalTrialLimitBytes;
+        _quotaLimitBytes = _trialLimitBytes;
         await _keychain.setLicenseActivated(false);
-        await _keychain.setQuotaLimitBytes(trialLimitBytes);
+        await _keychain.setBytesSlimmed(0);
+        await _keychain.setQuotaLimitBytes(_trialLimitBytes);
         await _saveLocalCache();
         await _patchUserQuotaToFirestore(client, emailDocId);
         notifyListeners();
@@ -693,10 +956,11 @@ class QuotaService extends ChangeNotifier {
 
   Future<void> _patchUserQuotaToFirestore(HttpClient client, String emailDocId) async {
     final nowIso = DateTime.now().toUtc().toIso8601String();
+    final acctTbSlimmed = _accountBytesSlimmed / 1099511627776.0;
     final payload = {
       'fields': {
-        'bytes_slimmed': {'integerValue': _totalBytesSlimmed.toString()},
-        'tb_slimmed': {'doubleValue': double.parse(totalTbSlimmed.toStringAsFixed(4))},
+        'bytes_slimmed': {'integerValue': _accountBytesSlimmed.toString()},
+        'tb_slimmed': {'doubleValue': double.parse(acctTbSlimmed.toStringAsFixed(4))},
         'bytes_saved': {'integerValue': _totalBytesSaved.toString()},
         'files_count': {'integerValue': _totalFilesSlimmed.toString()},
         'quota_limit_bytes': {'integerValue': _quotaLimitBytes.toString()},
@@ -705,7 +969,7 @@ class QuotaService extends ChangeNotifier {
       }
     };
 
-    final fieldsQuery = 'updateMask.fieldPaths=bytes_slimmed'
+    const fieldsQuery = 'updateMask.fieldPaths=bytes_slimmed'
         '&updateMask.fieldPaths=tb_slimmed'
         '&updateMask.fieldPaths=bytes_saved'
         '&updateMask.fieldPaths=files_count'

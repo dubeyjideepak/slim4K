@@ -67,11 +67,9 @@ class AuthService extends ChangeNotifier {
     return email.trim().toLowerCase().replaceAll('@', '_at_').replaceAll(RegExp(r'[^a-zA-Z0-9_\-\.]'), '_');
   }
 
-  /// Initiates Google Sign-In via standard Desktop OAuth2 Loopback (RFC 8252)
-  /// or interactive authentication.
+  /// Initiates Google Sign-In via genuine Desktop OAuth2 Loopback (RFC 8252).
   Future<UserProfile?> signInWithGoogle({
     required String hardwareClientId,
-    String? preferredEmail,
     String? customClientId,
   }) async {
     if (_isSigningIn) return null;
@@ -79,23 +77,7 @@ class AuthService extends ChangeNotifier {
     notifyListeners();
 
     try {
-      UserProfile? profile;
-
-      // 1. Check if preferredEmail was provided (direct login or test bypass)
-      if (preferredEmail != null && preferredEmail.contains('@')) {
-        final email = preferredEmail.trim().toLowerCase();
-        final name = email.split('@').first.replaceAll('.', ' ');
-        profile = UserProfile(
-          uid: 'google_${emailToDocId(email)}',
-          email: email,
-          displayName: name.isNotEmpty ? name[0].toUpperCase() + name.substring(1) : email,
-          photoUrl: 'https://www.gravatar.com/avatar/${email.hashCode}?d=identicon',
-          loggedInAt: DateTime.now(),
-        );
-      } else {
-        // 2. Perform Desktop Browser OAuth2 Loopback Flow
-        profile = await _performDesktopOAuthLoopback(customClientId: customClientId);
-      }
+      final profile = await _performDesktopOAuthLoopback(customClientId: customClientId);
 
       if (profile != null) {
         _currentUser = profile;

@@ -114,8 +114,12 @@ class _ActivationLockWidgetState extends State<ActivationLockWidget> {
                   // Subtitle explanation
                   Text(
                     is15DayExpiry
-                        ? 'This installation has remained offline for more than 15 days. As per security policy, access is locked until verified with the license server.'
-                        : 'Access for this installation has been deactivated by the administrator.',
+                        ? ((widget.activation.deactivationReason?.contains('24 hours') ?? false)
+                            ? widget.activation.deactivationReason!
+                            : 'This installation has remained offline for more than 15 days. As per security policy, access is locked until verified with the license server.')
+                        : (widget.activation.deactivationReason?.isNotEmpty == true
+                            ? widget.activation.deactivationReason!
+                            : 'Access for this installation has been deactivated by the administrator.'),
                     style: const TextStyle(
                       color: Colors.white70,
                       fontSize: 13,
