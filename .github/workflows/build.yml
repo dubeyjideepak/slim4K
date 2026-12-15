@@ -99,6 +99,28 @@ jobs:
           Copy-Item "$($binFolder.FullName)\ffprobe.exe" "build\windows\x64\runner\Release\"
           Write-Host "FFmpeg & FFprobe successfully bundled into Release payload."
 
+      - name: Bundle Visual C++ Runtime DLLs
+        shell: pwsh
+        run: |
+          $releaseDir = "build\windows\x64\runner\Release"
+          $requiredDlls = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
+          $optionalDlls = @("msvcp140_1.dll", "msvcp140_2.dll", "concrt140.dll")
+          foreach ($dll in $requiredDlls) {
+            $src = "C:\Windows\System32\$dll"
+            if (-not (Test-Path $src)) {
+              throw "Required MSVC runtime DLL not found: $src"
+            }
+            Copy-Item $src $releaseDir -Force
+            Write-Host "Bundled required DLL: $dll"
+          }
+          foreach ($dll in $optionalDlls) {
+            $src = "C:\Windows\System32\$dll"
+            if (Test-Path $src) {
+              Copy-Item $src $releaseDir -Force
+              Write-Host "Bundled optional DLL: $dll"
+            }
+          }
+
       - name: Create Portable Zip (Executable + Companion DLLs)
         shell: pwsh
         run: |

@@ -80,10 +80,10 @@ void main() {
     });
 
     test('AppUpdateService version comparison logic', () {
-      expect(AppUpdateService.currentAppVersion, equals('1.0.11'));
-      expect(AppUpdateService().isVersionGreater('1.1.0', '1.0.11'), isTrue);
-      expect(AppUpdateService().isVersionGreater('1.0.11', '1.0.11'), isFalse);
-      expect(AppUpdateService().isVersionGreater('1.0.10', '1.0.11'), isFalse);
+      expect(AppUpdateService.currentAppVersion, equals('1.0.12'));
+      expect(AppUpdateService().isVersionGreater('1.1.0', '1.0.12'), isTrue);
+      expect(AppUpdateService().isVersionGreater('1.0.12', '1.0.12'), isFalse);
+      expect(AppUpdateService().isVersionGreater('1.0.11', '1.0.12'), isFalse);
     });
 
     test('StudioPlan quota calculation and dynamic plans state', () {
