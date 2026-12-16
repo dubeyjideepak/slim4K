@@ -72,16 +72,7 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
     return plan.amount;
   }
 
-  int _strikeAmountFor(StudioPlan plan) {
-    final activeAmt = _currentAmountFor(plan);
-    if (_isCouponApplied && plan.amount > activeAmt) {
-      return plan.amount;
-    }
-    if (plan.originalAmount > activeAmt) {
-      return plan.originalAmount;
-    }
-    return 0;
-  }
+  // Full amount is shown until a valid coupon is applied (no strikethrough cut amounts).
 
   String _formatAmount(int numVal) {
     return numVal.toString().replaceAllMapped(
@@ -402,7 +393,6 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
   Widget _buildPlanCard(StudioPlan plan, int index, {bool expanded = true}) {
     final isSelected = _selectedPlan?.id == plan.id;
     final activeAmt = _currentAmountFor(plan);
-    final strikeAmt = _strikeAmountFor(plan);
 
     final card = InkWell(
       onTap: () {
@@ -469,17 +459,6 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                if (strikeAmt > 0) ...[
-                  Text(
-                    '₹${_formatAmount(strikeAmt)}',
-                    style: const TextStyle(
-                      color: Colors.white38,
-                      fontSize: 10.5,
-                      decoration: TextDecoration.lineThrough,
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                ],
                 Text(
                   '₹${_formatAmount(activeAmt)}',
                   style: TextStyle(
@@ -832,7 +811,6 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
                             Builder(
                               builder: (context) {
                                 final activeAmt = _currentAmountFor(selectedPlan);
-                                final strikeAmt = _strikeAmountFor(selectedPlan);
                                 final savings = _isCouponApplied && selectedPlan.amount > activeAmt
                                     ? selectedPlan.amount - activeAmt
                                     : 0;
@@ -843,20 +821,6 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
                                       crossAxisAlignment: CrossAxisAlignment.baseline,
                                       textBaseline: TextBaseline.alphabetic,
                                       children: [
-                                        if (strikeAmt > 0) ...[
-                                          Text(
-                                            '₹${_formatAmount(strikeAmt)}',
-                                            style: const TextStyle(
-                                              color: Colors.white38,
-                                              fontSize: 14,
-                                              fontWeight: FontWeight.bold,
-                                              decoration: TextDecoration.lineThrough,
-                                              decorationColor: Colors.redAccent,
-                                              decorationThickness: 2.0,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 8),
-                                        ],
                                         Text(
                                           '₹${_formatAmount(activeAmt)}',
                                           style: const TextStyle(
