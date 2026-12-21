@@ -204,8 +204,12 @@ class AuthService extends ChangeNotifier {
   void _openBrowser(String url) {
     try {
       if (!kIsWeb && Platform.isWindows) {
-        // PowerShell handles URLs with & and query parameters cleanly without cmd splitting
-        Process.run('powershell', ['-NoProfile', '-Command', 'Start-Process', '"$url"']);
+        // PowerShell Start-Process with single-quoted URL handles &, ?, = cleanly on Windows
+        final safeUrl = url.replaceAll("'", "''");
+        Process.run(
+          'powershell',
+          ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', "Start-Process '$safeUrl'"],
+        );
       } else if (!kIsWeb && Platform.isMacOS) {
         Process.run('open', [url]);
       } else if (!kIsWeb && Platform.isLinux) {

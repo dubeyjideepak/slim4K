@@ -21,6 +21,12 @@ class StudioPlan {
   final int originalAmount;
   final String cashfreeUrl;
   final String cashfreeOfferUrl;
+  final int installment1Amount;
+  final int installment2Amount;
+  final int discountedInstallment1Amount;
+  final int discountedInstallment2Amount;
+  final String cashfreePartUrl;
+  final String cashfreeOfferPartUrl;
 
   const StudioPlan({
     required this.id,
@@ -34,6 +40,12 @@ class StudioPlan {
     required this.originalAmount,
     this.cashfreeUrl = '',
     this.cashfreeOfferUrl = '',
+    this.installment1Amount = 0,
+    this.installment2Amount = 0,
+    this.discountedInstallment1Amount = 0,
+    this.discountedInstallment2Amount = 0,
+    this.cashfreePartUrl = '',
+    this.cashfreeOfferPartUrl = '',
   });
 
   int get quotaBytes => (quotaTb * 1099511627776.0).round();
@@ -129,10 +141,37 @@ class QuotaService extends ChangeNotifier {
   List<RemoteTermSection> get termsSections => _remoteTermsSections;
   List<StudioPlan> _plans = const [];
   List<StudioPlan> get plans => _plans;
-  String _cashfreePaymentUrl = 'https://payments.cashfree.com/forms/slim4k';
+  String _cashfreePaymentUrl = 'https://payments.cashfree.com/forms?code=slim4k';
   String get cashfreePaymentUrl => _cashfreePaymentUrl;
   String _cashfreeOfferUrl = 'https://payments.cashfree.com/forms/slim4k-offer';
   String get cashfreeOfferUrl => _cashfreeOfferUrl;
+  String _cashfreePartUrl = 'https://payments.cashfree.com/forms/slim4k-part';
+  String get cashfreePartUrl => _cashfreePartUrl;
+  String _cashfreeOfferPartUrl = 'https://payments.cashfree.com/forms/slim4k-offer-part';
+  String get cashfreeOfferPartUrl => _cashfreeOfferPartUrl;
+  bool _installmentEnabled = false;
+  bool get installmentEnabled => _installmentEnabled;
+  double _installmentInitialQuotaTb = 1.0;
+  double get installmentInitialQuotaTb => _installmentInitialQuotaTb;
+  int _installmentDueDays = 30;
+  int get installmentDueDays => _installmentDueDays;
+
+  // Active user installment state (populated from Firestore user_{email})
+  String _paymentStatus = '';
+  String get paymentStatus => _paymentStatus;
+  int _installmentStage = 0;
+  int get installmentStage => _installmentStage;
+  int _remainingDue = 0;
+  int get remainingDue => _remainingDue;
+  int _totalPlanAmount = 0;
+  int get totalPlanAmount => _totalPlanAmount;
+  DateTime? _installmentDueDate;
+  DateTime? get installmentDueDate => _installmentDueDate;
+  double _fullPlanQuotaTb = 0.0;
+  double get fullPlanQuotaTb => _fullPlanQuotaTb;
+  int _fullPlanValidityDays = 0;
+  int get fullPlanValidityDays => _fullPlanValidityDays;
+  bool get isPartialPaid => _paymentStatus == 'PARTIAL_PAID' && _remainingDue > 0;
   String _payeeName = 'NeerTech Technologies';
   String get payeeName => _payeeName;
   String _upiId = '';
@@ -461,6 +500,17 @@ class QuotaService extends ChangeNotifier {
         if (cfUrl != null && cfUrl.trim().isNotEmpty) _cashfreePaymentUrl = cfUrl.trim();
         final cfOffer = fields['cashfree_offer_url']?['stringValue']?.toString();
         if (cfOffer != null && cfOffer.trim().isNotEmpty) _cashfreeOfferUrl = cfOffer.trim();
+        final cfPart = fields['cashfree_part_url']?['stringValue']?.toString();
+        if (cfPart != null && cfPart.trim().isNotEmpty) _cashfreePartUrl = cfPart.trim();
+        final cfOfferPart = fields['cashfree_offer_part_url']?['stringValue']?.toString();
+        if (cfOfferPart != null && cfOfferPart.trim().isNotEmpty) _cashfreeOfferPartUrl = cfOfferPart.trim();
+        if (fields.containsKey('installment_enabled')) {
+          _installmentEnabled = fields['installment_enabled']?['booleanValue'] == true;
+        }
+        final instQuota = _parseFirestoreDouble(fields['installment_initial_quota_tb']);
+        if (instQuota != null && instQuota > 0) _installmentInitialQuotaTb = instQuota;
+        final instDue = _parseFirestoreInt(fields['installment_due_days']);
+        if (instDue != null && instDue > 0) _installmentDueDays = instDue;
         final payee = fields['payee_name']?['stringValue']?.toString();
         if (payee != null && payee.trim().isNotEmpty) _payeeName = payee.trim();
         final upi = fields['upi_id']?['stringValue']?.toString();
@@ -481,6 +531,10 @@ class QuotaService extends ChangeNotifier {
             final amount = _parseFirestoreInt(pf['amount']) ?? 0;
             final discounted = _parseFirestoreInt(pf['discounted_amount']) ?? amount;
             final orig = _parseFirestoreInt(pf['original_amount']) ?? amount;
+            final inst1 = _parseFirestoreInt(pf['installment_1_amount']) ?? (amount * 0.6).round();
+            final inst2 = _parseFirestoreInt(pf['installment_2_amount']) ?? max(0, amount - inst1);
+            final discInst1 = _parseFirestoreInt(pf['discounted_installment_1_amount']) ?? (discounted * 0.6).round();
+            final discInst2 = _parseFirestoreInt(pf['discounted_installment_2_amount']) ?? max(0, discounted - discInst1);
             if (quotaTb <= 0 || validityDays <= 0 || amount <= 0) continue;
             parsedPlans.add(
               StudioPlan(
@@ -501,6 +555,12 @@ class QuotaService extends ChangeNotifier {
                 originalAmount: orig > 0 ? orig : amount,
                 cashfreeUrl: pf['cashfree_url']?['stringValue']?.toString().trim() ?? _cashfreePaymentUrl,
                 cashfreeOfferUrl: pf['cashfree_offer_url']?['stringValue']?.toString().trim() ?? _cashfreeOfferUrl,
+                installment1Amount: inst1,
+                installment2Amount: inst2,
+                discountedInstallment1Amount: discInst1,
+                discountedInstallment2Amount: discInst2,
+                cashfreePartUrl: pf['cashfree_part_url']?['stringValue']?.toString().trim() ?? _cashfreePartUrl,
+                cashfreeOfferPartUrl: pf['cashfree_offer_part_url']?['stringValue']?.toString().trim() ?? _cashfreeOfferPartUrl,
               ),
             );
           }
@@ -774,6 +834,13 @@ class QuotaService extends ChangeNotifier {
     _activeSeats = [];
     _isSeatLimitReached = false;
     _accountInvoiceId = null;
+    _paymentStatus = '';
+    _installmentStage = 0;
+    _remainingDue = 0;
+    _totalPlanAmount = 0;
+    _installmentDueDate = null;
+    _fullPlanQuotaTb = 0.0;
+    _fullPlanValidityDays = 0;
     await _keychain.setLicenseActivated(false);
     await _keychain.setBytesSlimmed(0);
     await _keychain.setBytesSaved(0);
@@ -832,8 +899,16 @@ class QuotaService extends ChangeNotifier {
         final remoteSaved = _parseFirestoreInt(fields['bytes_saved']) ?? 0;
         final remoteFiles = _parseFirestoreInt(fields['files_count']) ?? 0;
         final isLicenseActive = fields['is_license_activated']?['booleanValue'] == true;
-        final paymentStatus = fields['payment_status']?['stringValue']?.toUpperCase();
+        final paymentStatus = fields['payment_status']?['stringValue']?.toUpperCase() ?? '';
         final hasPaidFlag = isLicenseActive || paymentStatus == 'PAID' || paymentStatus == 'SUCCESS';
+        _paymentStatus = paymentStatus;
+        _installmentStage = _parseFirestoreInt(fields['installment_stage']) ?? 0;
+        _remainingDue = _parseFirestoreInt(fields['remaining_due']) ?? 0;
+        _totalPlanAmount = _parseFirestoreInt(fields['total_plan_amount']) ?? 0;
+        final dueDateStr = fields['installment_due_date']?['stringValue']?.toString();
+        _installmentDueDate = dueDateStr != null && dueDateStr.isNotEmpty ? DateTime.tryParse(dueDateStr) : null;
+        _fullPlanQuotaTb = _parseFirestoreDouble(fields['full_plan_quota_tb']) ?? 0.0;
+        _fullPlanValidityDays = _parseFirestoreInt(fields['full_plan_validity_days']) ?? 0;
 
         final validityDays = _parseFirestoreInt(fields['validity_days']) ?? 365;
         final expiresAtStr = fields['expires_at']?['stringValue']?.toString() ??

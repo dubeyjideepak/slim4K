@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../models/app_activation.dart';
 import '../services/activation_service.dart';
+import '../services/auth_service.dart';
 
 class ActivationLockWidget extends StatefulWidget {
   final ClientActivation activation;
@@ -19,11 +20,15 @@ class ActivationLockWidget extends StatefulWidget {
 
 class _ActivationLockWidgetState extends State<ActivationLockWidget> {
   final ActivationService _activationService = ActivationService();
+  final AuthService _authService = AuthService();
   bool _isChecking = false;
+  bool _isSigningOut = false;
+  String? _statusFeedback;
 
   Future<void> _checkStatus() async {
     setState(() {
       _isChecking = true;
+      _statusFeedback = null;
     });
 
     try {
@@ -32,20 +37,51 @@ class _ActivationLockWidgetState extends State<ActivationLockWidget> {
           (updated.status == ActivationStatus.active ||
               updated.status == ActivationStatus.offlineGrace)) {
         widget.onReactivated();
+      } else if (mounted) {
+        final msg = updated.deactivationReason?.trim().isNotEmpty == true
+            ? updated.deactivationReason!.trim()
+            : 'Unable to re-activate right now. Please sign in again with your Google account or check your internet connection.';
+        setState(() => _statusFeedback = msg);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(msg),
+            backgroundColor: Colors.redAccent,
+            duration: const Duration(seconds: 4),
+          ),
+        );
       }
     } catch (e) {
       if (mounted) {
+        const msg = 'Connection failed: Please check internet connection.';
+        setState(() => _statusFeedback = msg);
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Connection failed: Please check internet connection.'),
+            content: Text(msg),
             backgroundColor: Colors.redAccent,
-            duration: Duration(seconds: 2),
+            duration: Duration(seconds: 3),
           ),
         );
       }
     } finally {
       if (mounted) {
         setState(() => _isChecking = false);
+      }
+    }
+  }
+
+  Future<void> _signInWithGoogleAgain() async {
+    setState(() {
+      _isSigningOut = true;
+      _statusFeedback = null;
+    });
+    try {
+      await _authService.signOut();
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isSigningOut = false;
+          _statusFeedback = 'Could not switch account: $e';
+        });
       }
     }
   }
@@ -153,22 +189,67 @@ class _ActivationLockWidgetState extends State<ActivationLockWidget> {
 
                   const SizedBox(height: 24),
 
-                  // Reactivate Button
+                  if (_statusFeedback != null && _statusFeedback!.isNotEmpty) ...[
+                    Container(
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(bottom: 14),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: primaryColor.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: primaryColor.withValues(alpha: 0.4)),
+                      ),
+                      child: Text(
+                        _statusFeedback!,
+                        style: TextStyle(color: primaryColor, fontSize: 12, height: 1.4),
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  ],
+
+                  // Primary Re-login with Google (Gmail) Button
                   SizedBox(
                     width: double.infinity,
                     height: 48,
                     child: ElevatedButton.icon(
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFF00E5FF),
-                        foregroundColor: Colors.black,
+                        backgroundColor: Colors.white,
+                        foregroundColor: Colors.black87,
                         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                       ),
-                      onPressed: _isChecking ? null : _checkStatus,
+                      onPressed: (_isChecking || _isSigningOut) ? null : _signInWithGoogleAgain,
+                      icon: _isSigningOut
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black87),
+                            )
+                          : const Icon(Icons.login_rounded, size: 20, color: Colors.black87),
+                      label: Text(
+                        _isSigningOut ? 'Opening Sign-In...' : 'Sign In with Google / Switch Gmail',
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                      ),
+                    ),
+                  ),
+
+                  const SizedBox(height: 12),
+
+                  // Secondary Reactivate / Re-verify Button
+                  SizedBox(
+                    width: double.infinity,
+                    height: 46,
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFF00E5FF),
+                        side: const BorderSide(color: Color(0xFF00E5FF)),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                      onPressed: (_isChecking || _isSigningOut) ? null : _checkStatus,
                       icon: _isChecking
                           ? const SizedBox(
                               width: 18,
                               height: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black),
+                              child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF00E5FF)),
                             )
                           : const Icon(Icons.refresh_rounded, size: 20),
                       label: Text(

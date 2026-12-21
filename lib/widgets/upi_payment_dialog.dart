@@ -38,12 +38,33 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
 
   // Coupon verification state (verified against Firestore coupon_<CODE>)
   String _verifiedCouponCode = '';
+  String? _verifiedTargetPlanId;
   int _verifiedCouponDiscount = 0;
   final Map<String, int> _couponPlanPrices = {};
   bool _isCouponApplied = false;
   bool _isVerifyingCoupon = false;
+  bool _isInstallmentMode = false; // false = Full (100%), true = 2 Installments (60% / 40%)
   String? _couponFeedback;
   final TextEditingController _couponController = TextEditingController();
+
+  bool get _isPartialBalanceMode => _quotaService.isPartialPaid;
+
+  StudioPlan? get _partialTargetPlan {
+    final pid = _quotaService.activePlanId;
+    if (pid != null && pid.isNotEmpty) {
+      for (final p in _plans) {
+        if (p.id == pid) return p;
+      }
+    }
+    return _selectedPlan;
+  }
+
+  bool get _isPartialOfferRate {
+    final p = _partialTargetPlan;
+    final total = _quotaService.totalPlanAmount;
+    if (p == null || total <= 0) return false;
+    return total < p.amount;
+  }
 
   String get _clientId => _activationService.currentActivation?.clientId ?? '';
 
@@ -56,8 +77,17 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
     return list[idx];
   }
 
-  int _currentAmountFor(StudioPlan plan) {
-    if (_isCouponApplied) {
+  bool _couponAppliesTo(StudioPlan plan) {
+    if (!_isCouponApplied) return false;
+    final locked = _verifiedTargetPlanId;
+    if (locked != null && locked.isNotEmpty) {
+      return locked == plan.id;
+    }
+    return true;
+  }
+
+  int _fullPlanAmountFor(StudioPlan plan) {
+    if (_couponAppliesTo(plan)) {
       final overridePrice = _couponPlanPrices[plan.id];
       if (overridePrice != null && overridePrice > 0) {
         return overridePrice;
@@ -70,6 +100,38 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
       }
     }
     return plan.amount;
+  }
+
+  int _currentAmountFor(StudioPlan plan) {
+    if (_isPartialBalanceMode) {
+      return _quotaService.remainingDue;
+    }
+    if (_isInstallmentMode && _quotaService.installmentEnabled) {
+      final useOffer = _couponAppliesTo(plan);
+      if (useOffer) {
+        return plan.discountedInstallment1Amount > 0
+            ? plan.discountedInstallment1Amount
+            : (_fullPlanAmountFor(plan) * 0.6).round();
+      }
+      return plan.installment1Amount > 0
+          ? plan.installment1Amount
+          : (plan.amount * 0.6).round();
+    }
+    return _fullPlanAmountFor(plan);
+  }
+
+  int _balanceDueFor(StudioPlan plan) {
+    if (_isPartialBalanceMode) return _quotaService.remainingDue;
+    if (!_isInstallmentMode || !_quotaService.installmentEnabled) return 0;
+    final useOffer = _couponAppliesTo(plan);
+    if (useOffer) {
+      return plan.discountedInstallment2Amount > 0
+          ? plan.discountedInstallment2Amount
+          : max(0, _fullPlanAmountFor(plan) - _currentAmountFor(plan));
+    }
+    return plan.installment2Amount > 0
+        ? plan.installment2Amount
+        : max(0, plan.amount - _currentAmountFor(plan));
   }
 
   // Full amount is shown until a valid coupon is applied (no strikethrough cut amounts).
@@ -85,13 +147,43 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
       tb == tb.roundToDouble() ? tb.toStringAsFixed(0) : tb.toStringAsFixed(1);
 
   String _currentPaymentUrlFor(StudioPlan plan) {
-    final baseUrl = _isCouponApplied
-        ? (plan.cashfreeOfferUrl.isNotEmpty
-            ? plan.cashfreeOfferUrl
-            : _quotaService.cashfreeOfferUrl)
-        : (plan.cashfreeUrl.isNotEmpty
-            ? plan.cashfreeUrl
-            : _quotaService.cashfreePaymentUrl);
+    final String baseUrl;
+    final String installmentTag;
+    final bool includeCoupon;
+
+    if (_isPartialBalanceMode) {
+      baseUrl = _isPartialOfferRate
+          ? (plan.cashfreeOfferPartUrl.isNotEmpty
+              ? plan.cashfreeOfferPartUrl
+              : _quotaService.cashfreeOfferPartUrl)
+          : (plan.cashfreePartUrl.isNotEmpty
+              ? plan.cashfreePartUrl
+              : _quotaService.cashfreePartUrl);
+      installmentTag = '2';
+      includeCoupon = false;
+    } else if (_isInstallmentMode && _quotaService.installmentEnabled) {
+      final useOffer = _couponAppliesTo(plan);
+      baseUrl = useOffer
+          ? (plan.cashfreeOfferPartUrl.isNotEmpty
+              ? plan.cashfreeOfferPartUrl
+              : _quotaService.cashfreeOfferPartUrl)
+          : (plan.cashfreePartUrl.isNotEmpty
+              ? plan.cashfreePartUrl
+              : _quotaService.cashfreePartUrl);
+      installmentTag = '1';
+      includeCoupon = useOffer;
+    } else {
+      final useOffer = _couponAppliesTo(plan);
+      baseUrl = useOffer
+          ? (plan.cashfreeOfferUrl.isNotEmpty
+              ? plan.cashfreeOfferUrl
+              : _quotaService.cashfreeOfferUrl)
+          : (plan.cashfreeUrl.isNotEmpty
+              ? plan.cashfreeUrl
+              : _quotaService.cashfreePaymentUrl);
+      installmentTag = '0';
+      includeCoupon = useOffer;
+    }
 
     final separator = baseUrl.contains('?') ? '&' : '?';
     final queryParams = <String>[];
@@ -105,10 +197,36 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
     }
     queryParams.add('plan=${Uri.encodeComponent(plan.id)}');
     queryParams.add('amount=${_currentAmountFor(plan)}');
-    if (_isCouponApplied && _verifiedCouponCode.isNotEmpty) {
+    queryParams.add('installment=$installmentTag');
+    if (includeCoupon && _verifiedCouponCode.isNotEmpty) {
       queryParams.add('coupon=${Uri.encodeComponent(_verifiedCouponCode)}');
     }
     return '$baseUrl$separator${queryParams.join('&')}';
+  }
+
+  Future<void> _recordPendingCouponForUser(String couponCode) async {
+    final user = AuthService().currentUser;
+    if (user == null || user.email.isEmpty) return;
+    try {
+      final emailDocId = AuthService.emailToDocId(user.email);
+      final client = HttpClient();
+      client.connectionTimeout = const Duration(seconds: 5);
+      final uri = Uri.parse(
+        'https://firestore.googleapis.com/v1/projects/${QuotaService.projectId}/databases/(default)/documents/apps/${QuotaService.appId}/clients/user_$emailDocId'
+        '?updateMask.fieldPaths=pending_coupon&updateMask.fieldPaths=pending_coupon_at&key=${QuotaService.apiKey}',
+      );
+      final req = await client.patchUrl(uri);
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode({
+        'fields': {
+          'pending_coupon': {'stringValue': couponCode},
+          'pending_coupon_at': {'stringValue': DateTime.now().toUtc().toIso8601String()},
+        },
+      }));
+      final resp = await req.close();
+      await resp.drain();
+      client.close();
+    } catch (_) {}
   }
 
   Future<void> _validateAndApplyCoupon(String code) async {
@@ -117,6 +235,7 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
       setState(() {
         _isCouponApplied = false;
         _verifiedCouponCode = '';
+        _verifiedTargetPlanId = null;
         _verifiedCouponDiscount = 0;
         _couponPlanPrices.clear();
         _couponFeedback = null;
@@ -128,6 +247,8 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
       _isVerifyingCoupon = true;
       _couponFeedback = 'Verifying coupon with server...';
     });
+
+    String failureMsg = '❌ Invalid or expired coupon code. Standard pricing applies.';
 
     try {
       final client = HttpClient();
@@ -142,13 +263,23 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
         final doc = jsonDecode(body) as Map<String, dynamic>;
         final fields = doc['fields'] as Map<String, dynamic>? ?? {};
         final isActive = fields['is_active']?['booleanValue'] == true;
+        final isUsed = fields['is_used']?['booleanValue'] == true;
+        final oneTime = fields['one_time']?['booleanValue'] == true;
+        final maxUses = _parseFirestoreInt(fields['max_uses']) ?? (oneTime ? 1 : 0);
+        final usedCount = _parseFirestoreInt(fields['used_count']) ?? 0;
 
         final expiresAtStr = fields['expires_at']?['stringValue']?.toString();
         final expiresAt = expiresAtStr != null ? DateTime.tryParse(expiresAtStr) : null;
         final notExpired = expiresAt == null || DateTime.now().isBefore(expiresAt);
 
-        if (isActive && notExpired) {
+        if (isUsed || (maxUses > 0 && usedCount >= maxUses)) {
+          failureMsg = '❌ This one-time coupon ($cleanCode) has already been used.';
+        } else if (!notExpired) {
+          failureMsg = '❌ Coupon $cleanCode has expired.';
+        } else if (isActive) {
           final parsedDiscount = _parseFirestoreInt(fields['discount_amount']) ?? _quotaService.couponDiscount;
+          final targetPlanId = fields['target_plan_id']?['stringValue']?.toString().trim();
+          final targetPlanName = fields['target_plan_name']?['stringValue']?.toString().trim();
           final Map<String, int> perPlanOverrides = {};
           for (final plan in _plans) {
             final byPlanKey = _parseFirestoreInt(fields['${plan.id}_price']) ??
@@ -158,18 +289,32 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
             }
           }
 
+          int? switchIdx;
+          if (targetPlanId != null && targetPlanId.isNotEmpty) {
+            final idx = _plans.indexWhere((p) => p.id == targetPlanId);
+            if (idx >= 0) switchIdx = idx;
+          }
+
           if (mounted) {
             setState(() {
               _isCouponApplied = true;
               _verifiedCouponCode = cleanCode;
+              _verifiedTargetPlanId = (targetPlanId != null && targetPlanId.isNotEmpty) ? targetPlanId : null;
               _verifiedCouponDiscount = parsedDiscount;
+              if (switchIdx != null) {
+                _selectedPlanIndex = switchIdx;
+              }
               _couponPlanPrices
                 ..clear()
                 ..addAll(perPlanOverrides);
               _isVerifyingCoupon = false;
-              _couponFeedback = '🎉 Coupon $cleanCode verified! Discounted pricing applied.';
+              final planNote = (targetPlanName != null && targetPlanName.isNotEmpty)
+                  ? ' for $targetPlanName'
+                  : '';
+              _couponFeedback = '🎉 ${oneTime ? "One-time coupon" : "Coupon"} $cleanCode applied$planNote! Checkout will redirect to Offer Page.';
             });
           }
+          _recordPendingCouponForUser(cleanCode);
           client.close();
           return;
         }
@@ -181,10 +326,11 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
       setState(() {
         _isCouponApplied = false;
         _verifiedCouponCode = '';
+        _verifiedTargetPlanId = null;
         _verifiedCouponDiscount = 0;
         _couponPlanPrices.clear();
         _isVerifyingCoupon = false;
-        _couponFeedback = '❌ Invalid or expired coupon code. Standard pricing applies.';
+        _couponFeedback = failureMsg;
       });
     }
   }
@@ -369,6 +515,9 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
   }
 
   void _openCashfreeCheckout(StudioPlan plan) {
+    if (_couponAppliesTo(plan) && _verifiedCouponCode.isNotEmpty) {
+      _recordPendingCouponForUser(_verifiedCouponCode);
+    }
     final targetUrl = _currentPaymentUrlFor(plan);
 
     Clipboard.setData(ClipboardData(text: targetUrl));
@@ -608,35 +757,135 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
                     ),
                   )
                 else
-                  Container(
-                    margin: const EdgeInsets.only(bottom: 16),
-                    padding: const EdgeInsets.all(6),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF161B22),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
-                    ),
-                    child: plans.length <= 3
-                        ? Row(
-                            children: [
-                              for (var i = 0; i < plans.length; i++) ...[
-                                if (i > 0) const SizedBox(width: 6),
-                                _buildPlanCard(plans[i], i, expanded: true),
-                              ],
-                            ],
-                          )
-                        : Wrap(
-                            spacing: 6,
-                            runSpacing: 6,
-                            children: [
-                              for (var i = 0; i < plans.length; i++)
-                                _buildPlanCard(plans[i], i, expanded: false),
-                            ],
+                  if (_isPartialBalanceMode)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 14),
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFFB300).withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFFFFB300), width: 1.3),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            '2ND INSTALLMENT (40% BALANCE DUE)',
+                            style: TextStyle(
+                              color: Color(0xFFFFD54F),
+                              fontSize: 11,
+                              fontWeight: FontWeight.bold,
+                              letterSpacing: 0.6,
+                            ),
                           ),
-                  ),
+                          const SizedBox(height: 6),
+                          Text(
+                            'Plan: ${_quotaService.activePlanName ?? selectedPlan?.name ?? 'Studio Plan'} • Remaining Balance: ₹${_formatAmount(_quotaService.remainingDue)}',
+                            style: const TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.bold),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Clearing this 40% balance unlocks the full ${_formatTb(_quotaService.fullPlanQuotaTb > 0 ? _quotaService.fullPlanQuotaTb : (selectedPlan?.quotaTb ?? 12))} TB quota & full validity automatically.',
+                            style: const TextStyle(color: Colors.white70, fontSize: 11),
+                          ),
+                        ],
+                      ),
+                    )
+                  else ...[
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF161B22),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+                      ),
+                      child: plans.length <= 3
+                          ? Row(
+                              children: [
+                                for (var i = 0; i < plans.length; i++) ...[
+                                  if (i > 0) const SizedBox(width: 6),
+                                  _buildPlanCard(plans[i], i, expanded: true),
+                                ],
+                              ],
+                            )
+                          : Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                for (var i = 0; i < plans.length; i++)
+                                  _buildPlanCard(plans[i], i, expanded: false),
+                              ],
+                            ),
+                    ),
+                    if (_quotaService.installmentEnabled)
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 12),
+                        padding: const EdgeInsets.all(6),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF161B22),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: InkWell(
+                                onTap: () => setState(() => _isInstallmentMode = false),
+                                borderRadius: BorderRadius.circular(8),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(vertical: 8),
+                                  decoration: BoxDecoration(
+                                    color: !_isInstallmentMode
+                                        ? const Color(0xFF00E5FF).withValues(alpha: 0.16)
+                                        : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(
+                                      color: !_isInstallmentMode ? const Color(0xFF00E5FF) : Colors.transparent,
+                                    ),
+                                  ),
+                                  child: const Column(
+                                    children: [
+                                      Text('Full Payment (100%)', style: TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.bold)),
+                                      Text('Unlock full TB instantly', style: TextStyle(color: Colors.white54, fontSize: 9.5)),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: InkWell(
+                                onTap: () => setState(() => _isInstallmentMode = true),
+                                borderRadius: BorderRadius.circular(8),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(vertical: 8),
+                                  decoration: BoxDecoration(
+                                    color: _isInstallmentMode
+                                        ? const Color(0xFFFFB300).withValues(alpha: 0.18)
+                                        : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(
+                                      color: _isInstallmentMode ? const Color(0xFFFFB300) : Colors.transparent,
+                                    ),
+                                  ),
+                                  child: const Column(
+                                    children: [
+                                      Text('2 Installments (60/40)', style: TextStyle(color: Color(0xFFFFD54F), fontSize: 11.5, fontWeight: FontWeight.bold)),
+                                      Text('1 TB / 30 days • 40% later', style: TextStyle(color: Colors.white60, fontSize: 9.5)),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
 
-                // Coupon Code Input (Verified directly from Firestore, e.g., provided by sales agent)
-                Container(
+                // Coupon Code Input (hidden when completing a 2nd installment balance)
+                if (!_isPartialBalanceMode)
+                  Container(
                   margin: const EdgeInsets.only(bottom: 16),
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
@@ -811,9 +1060,24 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
                             Builder(
                               builder: (context) {
                                 final activeAmt = _currentAmountFor(selectedPlan);
-                                final savings = _isCouponApplied && selectedPlan.amount > activeAmt
-                                    ? selectedPlan.amount - activeAmt
+                                final couponActiveHere = !_isPartialBalanceMode && _couponAppliesTo(selectedPlan);
+                                final savings = couponActiveHere && selectedPlan.amount > _fullPlanAmountFor(selectedPlan)
+                                    ? selectedPlan.amount - _fullPlanAmountFor(selectedPlan)
                                     : 0;
+                                final suffixLabel = _isPartialBalanceMode
+                                    ? '40% Balance'
+                                    : (_isInstallmentMode && _quotaService.installmentEnabled
+                                        ? '60% Down'
+                                        : '/ ${selectedPlan.validityLabel}');
+                                final badgeLabel = _isPartialBalanceMode
+                                    ? 'UNLOCKS FULL ${_formatTb(_quotaService.fullPlanQuotaTb > 0 ? _quotaService.fullPlanQuotaTb : selectedPlan.quotaTb)} TB'
+                                    : (_isInstallmentMode && _quotaService.installmentEnabled
+                                        ? '1 TB / ${_quotaService.installmentDueDays}D • ₹${_formatAmount(_balanceDueFor(selectedPlan))} LATER${couponActiveHere && savings > 0 ? ' • ₹${_formatAmount(savings)} OFF' : ''}'
+                                        : (couponActiveHere && savings > 0
+                                            ? '🎉 ₹${_formatAmount(savings)} COUPON APPLIED'
+                                            : (selectedPlan.badge.isNotEmpty
+                                                ? '${selectedPlan.badge} • ${selectedPlan.validityLabel.toUpperCase()}'
+                                                : selectedPlan.validityLabel.toUpperCase())));
                                 return Column(
                                   children: [
                                     Row(
@@ -831,7 +1095,7 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
                                         ),
                                         const SizedBox(width: 4),
                                         Text(
-                                          '/ ${selectedPlan.validityLabel}',
+                                          suffixLabel,
                                           style: const TextStyle(
                                             color: Colors.white70,
                                             fontSize: 12,
@@ -851,11 +1115,7 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
                                         ),
                                       ),
                                       child: Text(
-                                        _isCouponApplied && savings > 0
-                                            ? '🎉 ₹${_formatAmount(savings)} COUPON APPLIED'
-                                            : (selectedPlan.badge.isNotEmpty
-                                                ? '${selectedPlan.badge} • ${selectedPlan.validityLabel.toUpperCase()}'
-                                                : selectedPlan.validityLabel.toUpperCase()),
+                                        badgeLabel,
                                         style: const TextStyle(
                                           color: Color(0xFF00E676),
                                           fontSize: 9.5,
@@ -968,22 +1228,52 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
 
                         const SizedBox(height: 16),
 
-                        // PRIMARY BUTTON: Open Cashfree Checkout
+                        // Exact Cashfree Amount Instruction + PRIMARY BUTTON
                         if (!_isActivated && selectedPlan != null) ...[
+                          Container(
+                            width: double.infinity,
+                            margin: const EdgeInsets.only(bottom: 10),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: (_isPartialBalanceMode || _isInstallmentMode)
+                                  ? const Color(0xFFFFB300).withValues(alpha: 0.12)
+                                  : const Color(0xFF00E5FF).withValues(alpha: 0.08),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: (_isPartialBalanceMode || _isInstallmentMode)
+                                    ? const Color(0xFFFFB300).withValues(alpha: 0.45)
+                                    : const Color(0xFF00E5FF).withValues(alpha: 0.3),
+                              ),
+                            ),
+                            child: Text(
+                              _isPartialBalanceMode
+                                  ? 'On Cashfree, select: ₹${_formatAmount(_quotaService.remainingDue)} (2nd Installment 40% Balance)'
+                                  : (_isInstallmentMode && _quotaService.installmentEnabled
+                                      ? 'On Cashfree, select: ₹${_formatAmount(_currentAmountFor(selectedPlan))} (60% Down • Unlocks 1 TB / 30d • ₹${_formatAmount(_balanceDueFor(selectedPlan))} due later)'
+                                      : 'On Cashfree, select: ₹${_formatAmount(_currentAmountFor(selectedPlan))} (Full Payment • Instant Full Unlock)'),
+                              style: const TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w600, height: 1.35),
+                            ),
+                          ),
                           SizedBox(
                             width: double.infinity,
                             height: 44,
                             child: ElevatedButton.icon(
                               style: ElevatedButton.styleFrom(
-                                backgroundColor: const Color(0xFF00E5FF),
+                                backgroundColor: _isPartialBalanceMode
+                                    ? const Color(0xFF22C55E)
+                                    : const Color(0xFF00E5FF),
                                 foregroundColor: Colors.black,
                                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                               ),
                               onPressed: () => _openCashfreeCheckout(selectedPlan),
                               icon: const Icon(Icons.open_in_browser_rounded, size: 18),
                               label: Text(
-                                'Pay ₹${_formatAmount(_currentAmountFor(selectedPlan))} via Cashfree',
-                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                                _isPartialBalanceMode
+                                    ? 'Pay Remaining 40% (₹${_formatAmount(_quotaService.remainingDue)})'
+                                    : (_isInstallmentMode && _quotaService.installmentEnabled
+                                        ? 'Pay 60% Down (₹${_formatAmount(_currentAmountFor(selectedPlan))}) via Cashfree'
+                                        : 'Pay ₹${_formatAmount(_currentAmountFor(selectedPlan))} via Cashfree'),
+                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
                               ),
                             ),
                           ),
