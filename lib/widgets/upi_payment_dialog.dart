@@ -44,6 +44,7 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
   bool _isCouponApplied = false;
   bool _isVerifyingCoupon = false;
   bool _isInstallmentMode = false; // false = Full (100%), true = 2 Installments (60% / 40%)
+  bool _startedInPartialMode = false;
   String? _couponFeedback;
   final TextEditingController _couponController = TextEditingController();
 
@@ -146,11 +147,49 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
   String _formatTb(double tb) =>
       tb == tb.roundToDouble() ? tb.toStringAsFixed(0) : tb.toStringAsFixed(1);
 
+  static const String _lockedCheckoutBaseUrl = 'https://neertechtechnologies.in/checkout';
+
   String _currentPaymentUrlFor(StudioPlan plan) {
-    final String baseUrl;
+    final user = AuthService().currentUser;
     final String installmentTag;
     final bool includeCoupon;
+    final String paymentModeKey;
 
+    if (_isPartialBalanceMode) {
+      installmentTag = '2';
+      includeCoupon = false;
+      paymentModeKey = 'installment_2';
+    } else if (_isInstallmentMode && _quotaService.installmentEnabled) {
+      installmentTag = '1';
+      includeCoupon = _couponAppliesTo(plan);
+      paymentModeKey = 'installment';
+    } else {
+      installmentTag = '0';
+      includeCoupon = _couponAppliesTo(plan);
+      paymentModeKey = 'full';
+    }
+
+    // Primary path: Server-created locked-amount Cashfree PG Order via hosted checkout launcher
+    if (user != null && user.email.isNotEmpty) {
+      final params = <String>[
+        'email=${Uri.encodeComponent(user.email)}',
+        'plan=${Uri.encodeComponent(plan.id)}',
+        'mode=$paymentModeKey',
+      ];
+      if (includeCoupon && _verifiedCouponCode.isNotEmpty) {
+        params.add('coupon=${Uri.encodeComponent(_verifiedCouponCode)}');
+      }
+      if (_isPartialBalanceMode && _isPartialOfferRate) {
+        params.add('offer=1');
+      }
+      if (_clientId.isNotEmpty) {
+        params.add('client_id=${Uri.encodeComponent(_clientId)}');
+      }
+      return '$_lockedCheckoutBaseUrl?${params.join('&')}';
+    }
+
+    // Fallback when user email is unavailable: direct Cashfree Payment Form
+    final String baseUrl;
     if (_isPartialBalanceMode) {
       baseUrl = _isPartialOfferRate
           ? (plan.cashfreeOfferPartUrl.isNotEmpty
@@ -159,39 +198,26 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
           : (plan.cashfreePartUrl.isNotEmpty
               ? plan.cashfreePartUrl
               : _quotaService.cashfreePartUrl);
-      installmentTag = '2';
-      includeCoupon = false;
     } else if (_isInstallmentMode && _quotaService.installmentEnabled) {
-      final useOffer = _couponAppliesTo(plan);
-      baseUrl = useOffer
+      baseUrl = includeCoupon
           ? (plan.cashfreeOfferPartUrl.isNotEmpty
               ? plan.cashfreeOfferPartUrl
               : _quotaService.cashfreeOfferPartUrl)
           : (plan.cashfreePartUrl.isNotEmpty
               ? plan.cashfreePartUrl
               : _quotaService.cashfreePartUrl);
-      installmentTag = '1';
-      includeCoupon = useOffer;
     } else {
-      final useOffer = _couponAppliesTo(plan);
-      baseUrl = useOffer
+      baseUrl = includeCoupon
           ? (plan.cashfreeOfferUrl.isNotEmpty
               ? plan.cashfreeOfferUrl
               : _quotaService.cashfreeOfferUrl)
           : (plan.cashfreeUrl.isNotEmpty
               ? plan.cashfreeUrl
               : _quotaService.cashfreePaymentUrl);
-      installmentTag = '0';
-      includeCoupon = useOffer;
     }
 
     final separator = baseUrl.contains('?') ? '&' : '?';
     final queryParams = <String>[];
-
-    final user = AuthService().currentUser;
-    if (user != null && user.email.isNotEmpty) {
-      queryParams.add('customer_email=${Uri.encodeComponent(user.email)}');
-    }
     if (_clientId.isNotEmpty) {
       queryParams.add('customer_id=${Uri.encodeComponent(_clientId)}');
     }
@@ -353,6 +379,7 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
   @override
   void initState() {
     super.initState();
+    _startedInPartialMode = _quotaService.isPartialPaid;
     _loadDynamicPricingConfig();
 
     // Poll strictly the logged-in Google account doc every 3 seconds
@@ -431,8 +458,10 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
         final userFields = userDoc['fields'] as Map<String, dynamic>? ?? {};
 
         final isUserActivated = userFields['is_license_activated']?['booleanValue'] == true;
-        final userPayStatus = userFields['payment_status']?['stringValue']?.toUpperCase();
-        final hasPaidFlag = isUserActivated || userPayStatus == 'PAID' || userPayStatus == 'SUCCESS';
+        final userPayStatus = (userFields['payment_status']?['stringValue'] ?? '').toUpperCase();
+        final hasPaidFlag = _startedInPartialMode
+            ? (userPayStatus == 'PAID' || userPayStatus == 'SUCCESS')
+            : (isUserActivated || userPayStatus == 'PAID' || userPayStatus == 'SUCCESS');
 
         final validityDays = _parseFirestoreInt(userFields['validity_days']) ?? 365;
         final expiresAtStr = userFields['expires_at']?['stringValue']?.toString() ??
@@ -500,8 +529,9 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
       if (!isBackground && mounted) {
         setState(() {
           _isChecking = false;
-          _statusFeedback =
-              'Payment not detected yet for ${currentUser.email}. Make sure you use the same Google email at Cashfree checkout.';
+          _statusFeedback = _startedInPartialMode
+              ? '40% balance payment not detected yet for ${currentUser.email}. Complete Cashfree checkout to unlock your full plan.'
+              : 'Payment not detected yet for ${currentUser.email}. Make sure you use the same Google email at Cashfree checkout.';
         });
       }
     } catch (_) {
@@ -530,7 +560,8 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
     );
     try {
       if (!kIsWeb && Platform.isWindows) {
-        Process.run('powershell', ['-NoProfile', '-Command', 'Start-Process', '"$targetUrl"']);
+        final safeUrl = targetUrl.replaceAll("'", "''");
+        Process.run('powershell', ['-NoProfile', '-Command', "Start-Process '$safeUrl'"]);
       } else if (!kIsWeb && Platform.isMacOS) {
         Process.run('open', [targetUrl]);
       } else if (!kIsWeb && Platform.isLinux) {
@@ -1247,10 +1278,10 @@ class _UpiPaymentDialogState extends State<UpiPaymentDialog> {
                             ),
                             child: Text(
                               _isPartialBalanceMode
-                                  ? 'On Cashfree, select: ₹${_formatAmount(_quotaService.remainingDue)} (2nd Installment 40% Balance)'
+                                  ? '🔒 Exact Locked Checkout: ₹${_formatAmount(_quotaService.remainingDue)} (2nd Installment 40% Balance)'
                                   : (_isInstallmentMode && _quotaService.installmentEnabled
-                                      ? 'On Cashfree, select: ₹${_formatAmount(_currentAmountFor(selectedPlan))} (60% Down • Unlocks 1 TB / 30d • ₹${_formatAmount(_balanceDueFor(selectedPlan))} due later)'
-                                      : 'On Cashfree, select: ₹${_formatAmount(_currentAmountFor(selectedPlan))} (Full Payment • Instant Full Unlock)'),
+                                      ? '🔒 Exact Locked Checkout: ₹${_formatAmount(_currentAmountFor(selectedPlan))} (60% Down • Unlocks 1 TB / 30d • ₹${_formatAmount(_balanceDueFor(selectedPlan))} due later)'
+                                      : '🔒 Exact Locked Checkout: ₹${_formatAmount(_currentAmountFor(selectedPlan))} (Full Payment • Instant Full Unlock)'),
                               style: const TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w600, height: 1.35),
                             ),
                           ),
