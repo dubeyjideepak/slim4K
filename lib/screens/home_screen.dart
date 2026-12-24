@@ -41,7 +41,8 @@ class _HomeScreenState extends State<HomeScreen> {
       _isVerifyingRemotePermission ||
       _isProcessingBatch ||
       _tasks.any((t) => t.status == TaskStatus.compressing);
-  CompressionPreset _selectedPreset = CompressionPreset.smartAdaptive;
+  CompressionPreset _selectedPreset = CompressionPreset.slim10x;
+  final bool _showPresetSidebar = false;
   int _customBitrateKbps = 10000;
 
   // Activation & License State
@@ -2344,17 +2345,18 @@ class _HomeScreenState extends State<HomeScreen> {
           if (isDesktop) {
             return Row(
               children: [
-                Container(
-                  width: 310,
-                  decoration: const BoxDecoration(
-                    color: Color(0xFF0D1117),
-                    border: Border(right: BorderSide(color: Color(0xFF21262D))),
+                if (_showPresetSidebar)
+                  Container(
+                    width: 310,
+                    decoration: const BoxDecoration(
+                      color: Color(0xFF0D1117),
+                      border: Border(right: BorderSide(color: Color(0xFF21262D))),
+                    ),
+                    padding: const EdgeInsets.all(16),
+                    child: SingleChildScrollView(
+                      child: _buildPresetPanel(),
+                    ),
                   ),
-                  padding: const EdgeInsets.all(16),
-                  child: SingleChildScrollView(
-                    child: _buildPresetPanel(),
-                  ),
-                ),
                 Expanded(
                   child: Padding(
                     padding: const EdgeInsets.all(20),
@@ -2370,8 +2372,10 @@ class _HomeScreenState extends State<HomeScreen> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   _buildOfflineGraceBanner(),
-                  _buildMobilePresetSection(),
-                  const SizedBox(height: 14),
+                  if (_showPresetSidebar) ...[
+                    _buildMobilePresetSection(),
+                    const SizedBox(height: 14),
+                  ],
                   _buildRoiDashboardCard(),
                   const SizedBox(height: 14),
                   _buildHeroPickCard(),
